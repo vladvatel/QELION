@@ -109,9 +109,11 @@ class ContextAndMarkdownTest {
         assertEquals(2, window.history.size)
         assertEquals(MessageRole.USER, window.history[0].role)
         assertEquals(MessageRole.ASSISTANT, window.history[1].role)
-        val addendum = requireNotNull(window.systemAddendum)
-        assertTrue(addendum.contains("Rezumat anterior"))
-        assertTrue(addendum.contains("Limbă preferată: Română"))
+        val referenceContext = requireNotNull(window.untrustedReferenceContext)
+        assertTrue(referenceContext.contains("Rezumat anterior"))
+        assertTrue(referenceContext.contains("Limbă preferată"))
+        assertTrue(referenceContext.contains("Română"))
+        assertFalse(window.includeDeveloperIntroQuestion)
         assertTrue(window.currentPrompt.contains("raport.pdf"))
         assertTrue(window.currentPrompt.contains("Date financiare"))
 
@@ -123,8 +125,14 @@ class ContextAndMarkdownTest {
             pendingDocument = null,
             includeDeveloperIntroQuestion = true
         )
-        val firstInstallAddendum = requireNotNull(firstInstallWindow.systemAddendum)
-        assertTrue(firstInstallAddendum.contains(DefaultContextManager.DEVELOPER_INTRO_QUESTION))
+        assertEquals(null, firstInstallWindow.untrustedReferenceContext)
+        assertTrue(firstInstallWindow.includeDeveloperIntroQuestion)
+        val firstInstallSystem = FirebaseGeminiAiProvider.buildSystemInstructionText(
+            enableWebSearch = false,
+            officialModelName = "Gemini 4 Hydrogen",
+            includeDeveloperIntroQuestion = true
+        )
+        assertTrue(firstInstallSystem.contains(DefaultContextManager.DEVELOPER_INTRO_QUESTION))
     }
 
     @Test

@@ -10,25 +10,43 @@ import com.example.domain.model.Conversation
 import com.example.domain.model.DocumentFormat
 import com.example.domain.model.MemoryFact
 import com.example.domain.model.MessageRole
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import java.util.UUID
 
+/**
+ * Contract for conversation, message, and long-term memory persistence.
+ *
+ * Every one-shot read and write returns [Result] so failures are never conflated
+ * with empty results (`Result.success(null)` / `Result.success(emptyList())`) or
+ * silently treated as successful writes.
+ */
 interface ConversationRepository {
     fun observeConversations(): Flow<List<Conversation>>
     fun observeMessages(conversationId: String): Flow<List<ChatMessage>>
     fun observeMemoryFacts(): Flow<List<MemoryFact>>
-    suspend fun createConversation(title: String): Conversation
-    suspend fun getConversation(conversationId: String): Conversation?
-    suspend fun renameConversation(conversationId: String, newTitle: String)
-    suspend fun deleteConversation(conversationId: String)
-    suspend fun saveMessage(message: ChatMessage)
-    suspend fun deleteMessage(messageId: String)
-    suspend fun getMessagesSnapshot(conversationId: String): List<ChatMessage>
-    suspend fun getMemoryFactsSnapshot(): List<MemoryFact>
-    suspend fun saveMemoryFact(key: String, value: String, sourceConversationId: String?)
-    suspend fun deleteMemoryFact(factId: String)
-    suspend fun updateConversationSummary(conversationId: String, summary: String?)
+    suspend fun createConversation(title: String): Result<Conversation>
+    suspend fun getConversation(conversationId: String): Result<Conversation?>
+    suspend fun renameConversation(conversationId: String, newTitle: String): Result<Unit>
+    suspend fun deleteConversation(conversationId: String): Result<Unit>
+    suspend fun saveMessage(message: ChatMessage): Result<Unit>
+    suspend fun deleteMessage(conversationId: String, messageId: String): Result<Unit>
+    suspend fun getMessagesSnapshot(conversationId: String): Result<List<ChatMessage>>
+    suspend fun getMemoryFactsSnapshot(): Result<List<MemoryFact>>
+    suspend fun saveMemoryFact(key: String, value: String, sourceConversationId: String?): Result<Unit>
+    suspend fun deleteMemoryFact(factId: String): Result<Unit>
+    suspend fun updateConversationSummary(conversationId: String, summary: String?): Result<Unit>
+}
+
+internal suspend inline fun <T> runRepositoryCatching(block: () -> T): Result<T> {
+    return try {
+        Result.success(block())
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Result.failure(e)
+    }
 }
 
 class RoomConversationRepository(
@@ -45,51 +63,61 @@ class RoomConversationRepository(
     override fun observeMemoryFacts(): Flow<List<MemoryFact>> =
         memoryFactDao.observeMemoryFacts().map { list -> list.map { it.toDomain() } }
 
-    override suspend fun createConversation(title: String): Conversation {
+    override suspend fun createConversation(title: String): Result<Conversation> = runRepositoryCatching {
         val now = System.currentTimeMillis()
+        val cleanTitle = title.trim().ifEmpty { "Conversație nouă" }
         val entity = ConversationEntity(
             id = UUID.randomUUID().toString(),
-            title = title,
+            title = cleanTitle,
             createdAt = now,
             updatedAt = now
         )
         conversationDao.upsertConversation(entity)
-        return entity.toDomain()
+        entity.toDomain()
     }
 
-    override suspend fun getConversation(conversationId: String): Conversation? =
+    override suspend fun getConversation(conversationId: String): Result<Conversation?> = runRepositoryCatching {
         conversationDao.getConversationById(conversationId)?.toDomain()
-
-    override suspend fun renameConversation(conversationId: String, newTitle: String) {
-        val sanitized = newTitle.trim()
-        if (sanitized.isNotEmpty()) {
-            conversationDao.renameConversation(conversationId, sanitized, System.currentTimeMillis())
-        }
     }
 
-    override suspend fun deleteConversation(conversationId: String) {
+    override suspend fun renameConversation(conversationId: String, newTitle: String): Result<Unit> =
+        runRepositoryCatching {
+            val sanitized = newTitle.trim()
+            if (sanitized.isNotEmpty()) {
+                conversationDao.renameConversation(conversationId, sanitized, System.currentTimeMillis())
+            }
+        }
+
+    override suspend fun deleteConversation(conversationId: String): Result<Unit> = runRepositoryCatching {
         conversationDao.deleteConversation(conversationId)
     }
 
-    override suspend fun saveMessage(message: ChatMessage) {
-        conversationDao.upsertMessage(message.toEntity())
-        conversationDao.touchConversation(message.conversationId, message.createdAt)
+    override suspend fun saveMessage(message: ChatMessage): Result<Unit> = runRepositoryCatching {
+        conversationDao.saveMessageAndTouchConversation(message.toEntity())
     }
 
-    override suspend fun deleteMessage(messageId: String) {
-        conversationDao.deleteMessage(messageId)
-    }
+    override suspend fun deleteMessage(conversationId: String, messageId: String): Result<Unit> =
+        runRepositoryCatching {
+            conversationDao.deleteMessageInConversation(conversationId, messageId)
+        }
 
-    override suspend fun getMessagesSnapshot(conversationId: String): List<ChatMessage> =
-        conversationDao.getMessagesSnapshot(conversationId).map { it.toDomain() }
+    override suspend fun getMessagesSnapshot(conversationId: String): Result<List<ChatMessage>> =
+        runRepositoryCatching {
+            conversationDao.getMessagesSnapshot(conversationId).map { it.toDomain() }
+        }
 
-    override suspend fun getMemoryFactsSnapshot(): List<MemoryFact> =
+    override suspend fun getMemoryFactsSnapshot(): Result<List<MemoryFact>> = runRepositoryCatching {
         memoryFactDao.getMemoryFactsSnapshot().map { it.toDomain() }
+    }
 
-    override suspend fun saveMemoryFact(key: String, value: String, sourceConversationId: String?) {
+    override suspend fun saveMemoryFact(
+        key: String,
+        value: String,
+        sourceConversationId: String?
+    ): Result<Unit> = runRepositoryCatching {
         val cleanKey = key.trim()
         val cleanValue = value.trim()
-        if (cleanKey.isEmpty() || cleanValue.isEmpty()) return
+        if (cleanKey.isEmpty() || cleanValue.isEmpty()) return@runRepositoryCatching
 
         val existing = memoryFactDao.getMemoryFactByKey(cleanKey)
         val entity = MemoryFactEntity(
@@ -102,13 +130,17 @@ class RoomConversationRepository(
         memoryFactDao.upsertMemoryFact(entity)
     }
 
-    override suspend fun deleteMemoryFact(factId: String) {
+    override suspend fun deleteMemoryFact(factId: String): Result<Unit> = runRepositoryCatching {
         memoryFactDao.deleteMemoryFact(factId)
     }
 
-    override suspend fun updateConversationSummary(conversationId: String, summary: String?) {
-        conversationDao.updateConversationMemory(conversationId, summary?.trim()?.takeIf { it.isNotEmpty() })
-    }
+    override suspend fun updateConversationSummary(conversationId: String, summary: String?): Result<Unit> =
+        runRepositoryCatching {
+            conversationDao.updateConversationMemory(
+                conversationId,
+                summary?.trim()?.takeIf { it.isNotEmpty() }
+            )
+        }
 }
 
 private fun ConversationEntity.toDomain() = Conversation(

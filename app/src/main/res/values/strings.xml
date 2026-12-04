@@ -120,10 +120,30 @@
     <string name="error_quota_exceeded">Limita gratuită de utilizare pentru serviciul IA a fost atinsă temporar. Așteaptă câteva momente și apasă Reîncearcă.</string>
     <string name="error_server_busy">Serviciul IA este momentan suprasolicitat. Te rugăm să reîncerci în câteva secunde.</string>
     <string name="error_empty_response">Modelul IA a returnat un răspuns gol. Încearcă să reformulezi cererea.</string>
+    <string name="error_web_search_unavailable">Căutarea pe web nu este disponibilă momentan pe niciun model compatibil. Verifică conexiunea sau reîncearcă mai târziu.</string>
+    <string name="error_web_search_quota_exceeded">Limita de utilizare pentru modelele compatibile cu căutarea pe web a fost atinsă temporar. Așteaptă câteva momente și apasă Reîncearcă.</string>
     <string name="error_doc_unsupported">Formatul fișierului „%1$s” nu este acceptat. Formate suportate: PDF, TXT, DOCX, Markdown.</string>
     <string name="error_doc_empty">Nu s-a putut extrage text lizibil din „%1$s”. Documentul poate fi gol sau scanat ca imagine.</string>
     <string name="error_doc_read">Nu s-a putut citi fișierul „%1$s”: %2$s</string>
     <string name="error_doc_too_large">Fișierul „%1$s” depășește limita maximă acceptată de 20 MB.</string>
+    <string name="error_doc_archive_too_large">Arhiva documentului „%1$s” depășește limita de siguranță la decompresie.</string>
+    <string name="error_doc_too_many_entries">Documentul „%1$s” conține prea multe elemente interne și a fost respins din motive de siguranță.</string>
+    <string name="error_doc_xml_too_large">O secțiune XML din „%1$s” depășește limita maximă de siguranță.</string>
+    <string name="error_doc_pdf_too_many_pages">Documentul PDF „%1$s” depășește limita maximă acceptată de %2$d pagini.</string>
+    <string name="error_doc_timeout">Procesarea fișierului „%1$s” a depășit timpul maxim permis.</string>
+    <string name="error_storage_create_conversation">Nu s-a putut crea conversația. Mesajul tău a fost păstrat; verifică conexiunea și încearcă din nou.</string>
+    <string name="error_storage_save_message">Nu s-a putut salva mesajul. Textul și documentul atașat au fost păstrate; încearcă din nou.</string>
+    <string name="error_storage_save_reply">Răspunsul a fost generat, dar nu a putut fi salvat în stocare. Verifică sincronizarea.</string>
+    <string name="error_storage_read_conversation">Nu s-a putut încărca conversația. Generarea a fost oprită pentru a nu pierde contextul.</string>
+    <string name="error_storage_read_history">Nu s-a putut citi istoricul conversației. Generarea a fost oprită pentru a nu răspunde fără context complet.</string>
+    <string name="error_storage_read_memory">Nu s-au putut citi informațiile din memorie. Generarea a fost oprită pentru a păstra acuratețea contextului.</string>
+    <string name="error_storage_rename">Nu s-a putut redenumi conversația. Încearcă din nou.</string>
+    <string name="error_storage_delete_conversation">Nu s-a putut șterge conversația. Încearcă din nou.</string>
+    <string name="error_storage_delete_message">Nu s-a putut șterge mesajul anterior înainte de reîncercare.</string>
+    <string name="error_storage_memory_save">Nu s-a putut salva informația în memorie. Încearcă din nou.</string>
+    <string name="error_storage_memory_delete">Nu s-a putut șterge informația din memorie. Încearcă din nou.</string>
+    <string name="error_storage_summary_update">Nu s-a putut actualiza rezumatul conversației.</string>
+    <string name="error_storage_conversation_not_found">Conversația selectată nu a mai fost găsită.</string>
 
     <!-- Autentificare Google & Sincronizare Cloud -->
     <string name="auth_skip_guest">Continuă fără cont</string>

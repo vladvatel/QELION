@@ -610,41 +610,50 @@ private class FakeConversationRepository(
 
     override fun observeMemoryFacts(): Flow<List<MemoryFact>> = memoryFacts
 
-    override suspend fun createConversation(title: String): Conversation {
+    override suspend fun createConversation(title: String): Result<Conversation> {
         val now = System.currentTimeMillis()
         val conv = Conversation(id = UUID.randomUUID().toString(), title = title, createdAt = now, updatedAt = now)
         conversations.value = listOf(conv) + conversations.value
-        return conv
+        return Result.success(conv)
     }
 
-    override suspend fun getConversation(conversationId: String): Conversation? =
-        conversations.value.firstOrNull { it.id == conversationId }
+    override suspend fun getConversation(conversationId: String): Result<Conversation?> =
+        Result.success(conversations.value.firstOrNull { it.id == conversationId })
 
-    override suspend fun renameConversation(conversationId: String, newTitle: String) {
+    override suspend fun renameConversation(conversationId: String, newTitle: String): Result<Unit> {
         conversations.value = conversations.value.map {
             if (it.id == conversationId) it.copy(title = newTitle) else it
         }
+        return Result.success(Unit)
     }
 
-    override suspend fun deleteConversation(conversationId: String) {
+    override suspend fun deleteConversation(conversationId: String): Result<Unit> {
         conversations.value = conversations.value.filterNot { it.id == conversationId }
         messages.value = messages.value.filterNot { it.conversationId == conversationId }
+        return Result.success(Unit)
     }
 
-    override suspend fun saveMessage(message: ChatMessage) {
+    override suspend fun saveMessage(message: ChatMessage): Result<Unit> {
         messages.value = messages.value.filterNot { it.id == message.id } + message
+        return Result.success(Unit)
     }
 
-    override suspend fun deleteMessage(messageId: String) {
-        messages.value = messages.value.filterNot { it.id == messageId }
+    override suspend fun deleteMessage(conversationId: String, messageId: String): Result<Unit> {
+        messages.value = messages.value.filterNot { it.conversationId == conversationId && it.id == messageId }
+        return Result.success(Unit)
     }
 
-    override suspend fun getMessagesSnapshot(conversationId: String): List<ChatMessage> =
-        messages.value.filter { it.conversationId == conversationId }
+    override suspend fun getMessagesSnapshot(conversationId: String): Result<List<ChatMessage>> =
+        Result.success(messages.value.filter { it.conversationId == conversationId })
 
-    override suspend fun getMemoryFactsSnapshot(): List<MemoryFact> = memoryFacts.value
+    override suspend fun getMemoryFactsSnapshot(): Result<List<MemoryFact>> =
+        Result.success(memoryFacts.value)
 
-    override suspend fun saveMemoryFact(key: String, value: String, sourceConversationId: String?) {
+    override suspend fun saveMemoryFact(
+        key: String,
+        value: String,
+        sourceConversationId: String?
+    ): Result<Unit> {
         val existing = memoryFacts.value.firstOrNull { it.key == key }
         val fact = MemoryFact(
             id = existing?.id ?: UUID.randomUUID().toString(),
@@ -654,26 +663,32 @@ private class FakeConversationRepository(
             updatedAt = System.currentTimeMillis()
         )
         memoryFacts.value = memoryFacts.value.filterNot { it.id == fact.id } + fact
+        return Result.success(Unit)
     }
 
-    override suspend fun deleteMemoryFact(factId: String) {
+    override suspend fun deleteMemoryFact(factId: String): Result<Unit> {
         memoryFacts.value = memoryFacts.value.filterNot { it.id == factId }
+        return Result.success(Unit)
     }
 
-    override suspend fun updateConversationSummary(conversationId: String, summary: String?) {
+    override suspend fun updateConversationSummary(conversationId: String, summary: String?): Result<Unit> {
         conversations.value = conversations.value.map {
             if (it.id == conversationId) it.copy(summaryMemory = summary) else it
         }
+        return Result.success(Unit)
     }
 }
 
 private class FakeAiProvider(private val shouldFailFirst: Boolean = false) : AiProvider {
     private var attempts = 0
 
+    override val supportsWebSearch: Boolean = true
+
     override fun streamReply(
-        systemAddendum: String?,
+        referenceContext: String?,
         history: List<ContextTurn>,
-        userPrompt: String
+        userPrompt: String,
+        includeDeveloperIntroQuestion: Boolean
     ): Flow<AiStreamEvent> = flow {
         attempts++
         if (shouldFailFirst && attempts == 1) {

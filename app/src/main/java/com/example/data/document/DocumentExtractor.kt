@@ -11,17 +11,27 @@ import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException
 import com.tom_roush.pdfbox.text.PDFTextStripper
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
-import org.xmlpull.v1.XmlPullParser
-import org.xmlpull.v1.XmlPullParserFactory
+import kotlinx.coroutines.withTimeout
+import org.xml.sax.Attributes
+import org.xml.sax.InputSource
+import org.xml.sax.SAXException
+import org.xml.sax.helpers.DefaultHandler
 import java.io.ByteArrayInputStream
 import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
+import java.io.InputStreamReader
+import java.io.StringReader
 import java.nio.charset.StandardCharsets
 import java.util.UUID
 import java.util.zip.ZipInputStream
+import javax.xml.parsers.SAXParserFactory
 
 sealed interface DocumentExtractionResult {
     data class Success(val document: AttachedDocument) : DocumentExtractionResult
@@ -35,6 +45,22 @@ interface DocumentExtractor {
 class FileSizeLimitExceededException(
     val limitBytes: Long
 ) : IOException("File exceeded maximum allowed limit of $limitBytes bytes")
+
+enum class ZipLimitReason {
+    TOO_MANY_ENTRIES,
+    ENTRY_TOO_LARGE,
+    TOTAL_SIZE_TOO_LARGE
+}
+
+class ZipLimitExceededException(
+    val reason: ZipLimitReason,
+    val limit: Long
+) : IOException("ZIP archive limit exceeded: $reason ($limit)")
+
+class PdfPageLimitExceededException(
+    val pageCount: Int,
+    val maxPages: Int
+) : IOException("PDF page limit exceeded: $pageCount > $maxPages")
 
 /**
  * Wraps an [InputStream] and enforces a strict byte read cap even when the provider does not
@@ -69,6 +95,51 @@ class BoundedInputStream(
     }
 }
 
+/**
+ * Streams plain-text input while enforcing a strict character cap so large TXT/Markdown files
+ * are never loaded completely into memory.
+ */
+object PlainTextBoundedReader {
+    fun readBounded(
+        inputStream: InputStream,
+        maxChars: Int = AndroidDocumentExtractor.MAX_EXTRACTED_CHARS
+    ): Pair<String, Boolean> {
+        val reader = InputStreamReader(inputStream, StandardCharsets.UTF_8)
+        val buffer = CharArray(4096)
+        val sb = StringBuilder(minOf(maxChars, 16_384))
+        val targetLimit = maxChars + 1
+        var isFirstChunk = true
+        var truncated = false
+
+        while (sb.length < targetLimit) {
+            val read = reader.read(buffer)
+            if (read == -1) break
+            var start = 0
+            var count = read
+            if (isFirstChunk && count > 0 && buffer[0] == '\uFEFF') {
+                start = 1
+                count -= 1
+            }
+            isFirstChunk = false
+            if (count <= 0) continue
+
+            val remaining = targetLimit - sb.length
+            if (count > remaining) {
+                sb.append(buffer, start, remaining)
+                truncated = true
+                break
+            } else {
+                sb.append(buffer, start, count)
+            }
+        }
+        if (sb.length > maxChars) {
+            truncated = true
+            sb.setLength(maxChars)
+        }
+        return sb.toString() to truncated
+    }
+}
+
 class AndroidDocumentExtractor(
     private val context: Context
 ) : DocumentExtractor {
@@ -76,7 +147,9 @@ class AndroidDocumentExtractor(
     companion object {
         private const val TAG = "DocumentExtractor"
         const val MAX_FILE_SIZE_BYTES = 20L * 1024L * 1024L
-        private const val MAX_EXTRACTED_CHARS = 120_000
+        const val MAX_EXTRACTED_CHARS = 120_000
+        const val MAX_PDF_PAGES = 500
+        private const val EXTRACTION_TIMEOUT_MS = 30_000L
 
         @Volatile
         private var pdfBoxInitialized = false
@@ -114,17 +187,23 @@ class AndroidDocumentExtractor(
             )
 
         try {
-            val rawText = resolver.openInputStream(uri)?.use { rawStream ->
-                BoundedInputStream(rawStream, MAX_FILE_SIZE_BYTES).use { boundedStream ->
-                    when (format) {
-                        DocumentFormat.TXT, DocumentFormat.MARKDOWN -> extractPlainText(boundedStream)
-                        DocumentFormat.PDF -> extractPdfText(boundedStream)
-                        DocumentFormat.DOCX -> DocxZipExtractor.extractText(boundedStream)
+            val (rawText, truncatedDuringRead) = withTimeout(EXTRACTION_TIMEOUT_MS) {
+                resolver.openInputStream(uri)?.use { rawStream ->
+                    BoundedInputStream(rawStream, MAX_FILE_SIZE_BYTES).use { boundedStream ->
+                        when (format) {
+                            DocumentFormat.TXT, DocumentFormat.MARKDOWN ->
+                                PlainTextBoundedReader.readBounded(boundedStream, MAX_EXTRACTED_CHARS)
+                            DocumentFormat.PDF ->
+                                extractPdfText(boundedStream)
+                            DocumentFormat.DOCX ->
+                                DocxZipExtractor.extractTextWithMetadata(
+                                    inputStream = boundedStream,
+                                    maxExtractedChars = MAX_EXTRACTED_CHARS
+                                )
+                        }
                     }
-                }
-            } ?: return@withContext DocumentExtractionResult.Error(
-                context.getString(R.string.error_doc_read, fileName, "Flux indisponibil")
-            )
+                } ?: throw IOException("Flux indisponibil")
+            }
 
             val normalized = rawText
                 .replace("\r\n", "\n")
@@ -137,8 +216,8 @@ class AndroidDocumentExtractor(
                 )
             }
 
-            val wasTruncated = normalized.length > MAX_EXTRACTED_CHARS
-            val finalContent = if (wasTruncated) {
+            val wasTruncated = truncatedDuringRead || normalized.length > MAX_EXTRACTED_CHARS
+            val finalContent = if (normalized.length > MAX_EXTRACTED_CHARS) {
                 normalized.take(MAX_EXTRACTED_CHARS)
             } else {
                 normalized
@@ -151,17 +230,41 @@ class AndroidDocumentExtractor(
                     mimeType = mimeType.ifBlank { defaultMimeFor(format) },
                     format = format,
                     extractedText = finalContent,
-                    charCount = normalized.length,
+                    charCount = finalContent.length,
                     wasTruncated = wasTruncated
                 )
             )
-        } catch (e: FileSizeLimitExceededException) {
-            Log.w(TAG, "Stream exceeded 20 MB limit: $fileName", e)
+        } catch (e: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            Log.w(TAG, "Document extraction timed out (format=${format.name})")
+            DocumentExtractionResult.Error(
+                context.getString(R.string.error_doc_timeout, fileName)
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: FileSizeLimitExceededException) {
+            Log.w(TAG, "Document stream exceeded compressed size limit (format=${format.name})")
             DocumentExtractionResult.Error(
                 context.getString(R.string.error_doc_too_large, fileName)
             )
-        } catch (e: InvalidPasswordException) {
-            Log.w(TAG, "Encrypted PDF rejected: $fileName", e)
+        } catch (e: ZipLimitExceededException) {
+            Log.w(TAG, "DOCX archive rejected by safety limit (reason=${e.reason.name})")
+            val errorMsg = when (e.reason) {
+                ZipLimitReason.TOO_MANY_ENTRIES ->
+                    context.getString(R.string.error_doc_too_many_entries, fileName)
+                ZipLimitReason.ENTRY_TOO_LARGE ->
+                    context.getString(R.string.error_doc_xml_too_large, fileName)
+                ZipLimitReason.TOTAL_SIZE_TOO_LARGE ->
+                    context.getString(R.string.error_doc_archive_too_large, fileName)
+            }
+            DocumentExtractionResult.Error(errorMsg)
+        } catch (e: PdfPageLimitExceededException) {
+            Log.w(TAG, "PDF page limit exceeded (pages=${e.pageCount}, max=${e.maxPages})")
+            DocumentExtractionResult.Error(
+                context.getString(R.string.error_doc_pdf_too_many_pages, fileName, e.maxPages)
+            )
+        } catch (_: InvalidPasswordException) {
+            Log.w(TAG, "Encrypted PDF rejected (format=${format.name})")
             DocumentExtractionResult.Error(
                 context.getString(
                     R.string.error_doc_read,
@@ -170,12 +273,12 @@ class AndroidDocumentExtractor(
                 )
             )
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to extract document: $fileName", e)
+            Log.e(TAG, "Failed to extract document (format=${format.name}, type=${e::class.java.simpleName})")
             DocumentExtractionResult.Error(
                 context.getString(
                     R.string.error_doc_read,
                     fileName,
-                    e.localizedMessage ?: "Eroare necunoscută"
+                    "Fișierul nu a putut fi procesat."
                 )
             )
         }
@@ -208,21 +311,46 @@ class AndroidDocumentExtractor(
         return (displayName?.takeIf { it.isNotBlank() } ?: fallbackName) to size
     }
 
-    private fun extractPlainText(inputStream: InputStream): String {
-        val text = inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
-        return text.removePrefix("\uFEFF")
-    }
-
-    private fun extractPdfText(inputStream: InputStream): String {
+    private suspend fun extractPdfText(inputStream: InputStream): Pair<String, Boolean> {
         if (!pdfBoxInitialized) {
             PDFBoxResourceLoader.init(context.applicationContext)
             pdfBoxInitialized = true
         }
         return PDDocument.load(inputStream).use { document ->
+            val totalPages = document.numberOfPages
+            if (totalPages > MAX_PDF_PAGES) {
+                throw PdfPageLimitExceededException(totalPages, MAX_PDF_PAGES)
+            }
             val stripper = PDFTextStripper().apply {
                 sortByPosition = true
             }
-            stripper.getText(document)
+            val sb = StringBuilder()
+            var truncated = false
+            for (page in 1..totalPages) {
+                currentCoroutineContext().ensureActive()
+                stripper.startPage = page
+                stripper.endPage = page
+                val pageText = stripper.getText(document)
+                if (pageText.isNotEmpty()) {
+                    val remaining = (MAX_EXTRACTED_CHARS + 1) - sb.length
+                    if (pageText.length > remaining) {
+                        sb.append(pageText, 0, remaining)
+                        truncated = true
+                        break
+                    } else {
+                        sb.append(pageText)
+                    }
+                }
+                if (sb.length > MAX_EXTRACTED_CHARS) {
+                    truncated = true
+                    break
+                }
+            }
+            if (sb.length > MAX_EXTRACTED_CHARS) {
+                truncated = true
+                sb.setLength(MAX_EXTRACTED_CHARS)
+            }
+            sb.toString() to truncated
         }
     }
 
@@ -234,39 +362,177 @@ class AndroidDocumentExtractor(
     }
 }
 
+private class ByteBudgetCounter(val maxTotalBytes: Long) {
+    var totalRead: Long = 0L
+
+    fun record(count: Int) {
+        if (count <= 0) return
+        totalRead += count
+        if (totalRead > maxTotalBytes) {
+            throw ZipLimitExceededException(ZipLimitReason.TOTAL_SIZE_TOO_LARGE, maxTotalBytes)
+        }
+    }
+}
+
+/**
+ * Non-closing wrapper over [ZipInputStream] that strictly bounds both per-entry decompressed
+ * bytes and total cumulative decompressed bytes across the entire DOCX archive.
+ */
+private class NonClosingZipEntryBoundedStream(
+    delegate: InputStream,
+    private val maxEntryBytes: Long,
+    private val totalCounter: ByteBudgetCounter
+) : FilterInputStream(delegate) {
+    private var entryRead: Long = 0L
+
+    override fun read(): Int {
+        val b = super.read()
+        if (b != -1) {
+            entryRead++
+            if (entryRead > maxEntryBytes) {
+                throw ZipLimitExceededException(ZipLimitReason.ENTRY_TOO_LARGE, maxEntryBytes)
+            }
+            totalCounter.record(1)
+        }
+        return b
+    }
+
+    override fun read(b: ByteArray, off: Int, len: Int): Int {
+        val count = super.read(b, off, len)
+        if (count > 0) {
+            entryRead += count
+            if (entryRead > maxEntryBytes) {
+                throw ZipLimitExceededException(ZipLimitReason.ENTRY_TOO_LARGE, maxEntryBytes)
+            }
+            totalCounter.record(count)
+        }
+        return count
+    }
+
+    override fun close() {
+        // Intentionally do not close the underlying ZipInputStream.
+    }
+}
+
 object DocxZipExtractor {
-    private val headerRegex = Regex("^word/header.*\\.xml$", RegexOption.IGNORE_CASE)
-    private val footerRegex = Regex("^word/footer.*\\.xml$", RegexOption.IGNORE_CASE)
+    const val MAX_ZIP_ENTRIES = 500
+    const val MAX_ENTRY_DECOMPRESSED_BYTES = 8L * 1024L * 1024L
+    const val MAX_TOTAL_DECOMPRESSED_BYTES = 20L * 1024L * 1024L
+    private const val MAX_SKIP_TOTAL_BYTES = 50L * 1024L * 1024L
+
+    private val headerRegex = Regex("^word/header[^/]*\\.xml$", RegexOption.IGNORE_CASE)
+    private val footerRegex = Regex("^word/footer[^/]*\\.xml$", RegexOption.IGNORE_CASE)
+
+    fun isSafeEntryName(name: String): Boolean {
+        if (name.isBlank() || name.startsWith("/") || name.startsWith("\\") || name.contains('\u0000')) {
+            return false
+        }
+        val normalized = name.replace('\\', '/')
+        val segments = normalized.split('/')
+        return segments.none { it == ".." }
+    }
 
     /**
-     * Extracts text from a DOCX ZIP archive, guaranteeing logical order:
-     * headers -> word/document.xml -> footers regardless of ZIP entry storage order.
+     * Extracts text from a DOCX ZIP archive with strict ZIP-bomb protection, guaranteeing
+     * logical order: headers -> word/document.xml -> footers regardless of ZIP entry order.
      */
-    fun extractText(inputStream: InputStream): String {
+    fun extractText(
+        inputStream: InputStream,
+        maxEntries: Int = MAX_ZIP_ENTRIES,
+        maxEntryBytes: Long = MAX_ENTRY_DECOMPRESSED_BYTES,
+        maxTotalBytes: Long = MAX_TOTAL_DECOMPRESSED_BYTES,
+        maxExtractedChars: Int = AndroidDocumentExtractor.MAX_EXTRACTED_CHARS
+    ): String {
+        return extractTextWithMetadata(
+            inputStream = inputStream,
+            maxEntries = maxEntries,
+            maxEntryBytes = maxEntryBytes,
+            maxTotalBytes = maxTotalBytes,
+            maxExtractedChars = maxExtractedChars
+        ).first
+    }
+
+    fun extractTextWithMetadata(
+        inputStream: InputStream,
+        maxEntries: Int = MAX_ZIP_ENTRIES,
+        maxEntryBytes: Long = MAX_ENTRY_DECOMPRESSED_BYTES,
+        maxTotalBytes: Long = MAX_TOTAL_DECOMPRESSED_BYTES,
+        maxExtractedChars: Int = AndroidDocumentExtractor.MAX_EXTRACTED_CHARS
+    ): Pair<String, Boolean> {
         val headers = mutableListOf<Pair<String, String>>()
         var documentBody: String? = null
         val footers = mutableListOf<Pair<String, String>>()
+        val xmlByteBudget = ByteBudgetCounter(maxTotalBytes)
+        val totalArchiveSkipBudget = ByteBudgetCounter(maxOf(maxTotalBytes, MAX_SKIP_TOTAL_BYTES))
+        var entryCount = 0
+        var totalCharsCollected = 0
+        var anyTruncated = false
+        val skipBuffer = ByteArray(4096)
 
         ZipInputStream(inputStream).use { zip ->
             var entry = zip.nextEntry
             while (entry != null) {
+                entryCount++
+                if (entryCount > maxEntries) {
+                    throw ZipLimitExceededException(ZipLimitReason.TOO_MANY_ENTRIES, maxEntries.toLong())
+                }
+
                 val name = entry.name
-                if (!entry.isDirectory) {
-                    when {
-                        headerRegex.matches(name) -> {
-                            val parsed = DocxXmlParser.extractTextFromXml(zip.readBytes())
-                            if (parsed.isNotBlank()) headers.add(name to parsed)
-                        }
-                        name.equals("word/document.xml", ignoreCase = true) -> {
-                            val parsed = DocxXmlParser.extractTextFromXml(zip.readBytes())
-                            if (parsed.isNotBlank()) documentBody = parsed
-                        }
-                        footerRegex.matches(name) -> {
-                            val parsed = DocxXmlParser.extractTextFromXml(zip.readBytes())
-                            if (parsed.isNotBlank()) footers.add(name to parsed)
+                val declaredSize = entry.size
+                val isTargetXml = !entry.isDirectory && isSafeEntryName(name) && (
+                    headerRegex.matches(name) ||
+                        name.equals("word/document.xml", ignoreCase = true) ||
+                        footerRegex.matches(name)
+                    )
+
+                if (isTargetXml) {
+                    if (declaredSize > maxEntryBytes) {
+                        throw ZipLimitExceededException(ZipLimitReason.ENTRY_TOO_LARGE, maxEntryBytes)
+                    }
+                    if (declaredSize > 0 && xmlByteBudget.totalRead + declaredSize > maxTotalBytes) {
+                        throw ZipLimitExceededException(ZipLimitReason.TOTAL_SIZE_TOO_LARGE, maxTotalBytes)
+                    }
+
+                    val remainingChars = (maxExtractedChars + 1 - totalCharsCollected).coerceAtLeast(1)
+                    val boundedEntryStream = NonClosingZipEntryBoundedStream(
+                        delegate = zip,
+                        maxEntryBytes = maxEntryBytes,
+                        totalCounter = xmlByteBudget
+                    )
+                    val (parsed, entryTruncated) = DocxXmlParser.extractTextFromXmlStream(
+                        inputStream = boundedEntryStream,
+                        maxChars = remainingChars
+                    )
+                    if (parsed.isNotBlank()) {
+                        totalCharsCollected += parsed.length
+                        when {
+                            headerRegex.matches(name) -> headers.add(name to parsed)
+                            name.equals("word/document.xml", ignoreCase = true) -> documentBody = parsed
+                            footerRegex.matches(name) -> footers.add(name to parsed)
                         }
                     }
+                    if (entryTruncated || totalCharsCollected > maxExtractedChars) {
+                        anyTruncated = true
+                        // Drain remaining bytes only within safety cap to avoid hanging on a bomb.
+                        drainBounded(boundedEntryStream, skipBuffer)
+                        break
+                    }
+                    // Ensure any trailing XML bytes inside this entry are accounted for in the budget.
+                    drainBounded(boundedEntryStream, skipBuffer)
+                } else if (!entry.isDirectory) {
+                    if (declaredSize > totalArchiveSkipBudget.maxTotalBytes) {
+                        throw ZipLimitExceededException(
+                            ZipLimitReason.TOTAL_SIZE_TOO_LARGE,
+                            totalArchiveSkipBudget.maxTotalBytes
+                        )
+                    }
+                    while (true) {
+                        val read = zip.read(skipBuffer)
+                        if (read == -1) break
+                        totalArchiveSkipBudget.record(read)
+                    }
                 }
+
                 zip.closeEntry()
                 entry = zip.nextEntry
             }
@@ -277,55 +543,146 @@ object DocxZipExtractor {
             documentBody?.let { add(it) }
             footers.sortedBy { it.first }.forEach { add(it.second) }
         }
-        return orderedParts.joinToString("\n\n")
+        val combined = orderedParts.joinToString("\n\n")
+        return if (combined.length > maxExtractedChars) {
+            combined.take(maxExtractedChars) to true
+        } else {
+            combined to anyTruncated
+        }
+    }
+
+    private fun drainBounded(stream: InputStream, buffer: ByteArray) {
+        while (stream.read(buffer) != -1) {
+            // Bounded stream enforces per-entry and cumulative byte caps automatically.
+        }
     }
 }
 
-object DocxXmlParser {
-    fun extractTextFromXml(xmlBytes: ByteArray): String {
-        val factory = XmlPullParserFactory.newInstance().apply {
-            isNamespaceAware = false
-        }
-        val parser = factory.newPullParser().apply {
-            setInput(ByteArrayInputStream(xmlBytes), "UTF-8")
-        }
+private class CharLimitReachedSaxException : SAXException("Character limit reached")
 
-        val sb = StringBuilder()
-        var insideTextTag = false
-        var eventType = parser.eventType
-        while (eventType != XmlPullParser.END_DOCUMENT) {
-            val tagName = parser.name?.substringAfter(':')
-            when (eventType) {
-                XmlPullParser.START_TAG -> {
-                    when (tagName) {
-                        "t" -> insideTextTag = true
-                        "tab" -> sb.append('\t')
-                        "br", "cr" -> sb.append('\n')
-                    }
+object DocxXmlParser {
+
+    fun extractTextFromXml(
+        xmlBytes: ByteArray,
+        maxChars: Int = AndroidDocumentExtractor.MAX_EXTRACTED_CHARS
+    ): String {
+        return extractTextFromXmlStream(ByteArrayInputStream(xmlBytes), maxChars).first
+    }
+
+    /**
+     * Streams WordprocessingML XML via a hardened [SAXParserFactory] (external entities and DTDs
+     * disabled) and stops immediately once [maxChars] is reached.
+     */
+    fun extractTextFromXmlStream(
+        inputStream: InputStream,
+        maxChars: Int = AndroidDocumentExtractor.MAX_EXTRACTED_CHARS
+    ): Pair<String, Boolean> {
+        val factory = createHardenedSaxFactory()
+        val parser = factory.newSAXParser()
+        val sb = StringBuilder(minOf(maxChars, 8192))
+        var truncated = false
+        val captureLimit = maxChars + 1
+
+        val handler = object : DefaultHandler() {
+            private var insideTextTag = false
+
+            override fun resolveEntity(publicId: String?, systemId: String?): InputSource {
+                return InputSource(StringReader(""))
+            }
+
+            override fun startElement(
+                uri: String?,
+                localName: String?,
+                qName: String?,
+                attributes: Attributes?
+            ) {
+                val tag = (qName?.takeIf { it.isNotEmpty() } ?: localName.orEmpty()).substringAfter(':')
+                when (tag) {
+                    "t" -> insideTextTag = true
+                    "tab" -> appendChar('\t')
+                    "br", "cr" -> appendChar('\n')
                 }
-                XmlPullParser.TEXT -> {
-                    if (insideTextTag) {
-                        sb.append(parser.text.orEmpty())
-                    }
+            }
+
+            override fun characters(ch: CharArray, start: Int, length: Int) {
+                if (!insideTextTag || length <= 0) return
+                val remaining = captureLimit - sb.length
+                if (remaining <= 0) {
+                    truncated = true
+                    throw CharLimitReachedSaxException()
                 }
-                XmlPullParser.END_TAG -> {
-                    when (tagName) {
-                        "t" -> insideTextTag = false
-                        "p" -> {
-                            if (sb.isNotEmpty() && sb.last() != '\n') {
-                                sb.append('\n')
-                            }
+                if (length >= remaining) {
+                    sb.append(ch, start, remaining)
+                    if (sb.length > maxChars) {
+                        truncated = true
+                        throw CharLimitReachedSaxException()
+                    }
+                } else {
+                    sb.append(ch, start, length)
+                }
+            }
+
+            override fun endElement(uri: String?, localName: String?, qName: String?) {
+                val tag = (qName?.takeIf { it.isNotEmpty() } ?: localName.orEmpty()).substringAfter(':')
+                when (tag) {
+                    "t" -> insideTextTag = false
+                    "p" -> {
+                        if (sb.isNotEmpty() && sb.last() != '\n') {
+                            appendChar('\n')
                         }
-                        "tc" -> {
-                            if (sb.isNotEmpty() && sb.last() != '\n' && sb.last() != '\t') {
-                                sb.append(" | ")
-                            }
+                    }
+                    "tc" -> {
+                        if (sb.isNotEmpty() && sb.last() != '\n' && sb.last() != '\t') {
+                            appendString(" | ")
                         }
                     }
                 }
             }
-            eventType = parser.next()
+
+            private fun appendChar(c: Char) {
+                if (sb.length >= captureLimit) {
+                    truncated = true
+                    throw CharLimitReachedSaxException()
+                }
+                sb.append(c)
+                if (sb.length > maxChars) {
+                    truncated = true
+                    throw CharLimitReachedSaxException()
+                }
+            }
+
+            private fun appendString(s: String) {
+                for (c in s) {
+                    appendChar(c)
+                }
+            }
         }
-        return sb.toString().trim()
+
+        try {
+            val source = InputSource(inputStream).apply {
+                encoding = "UTF-8"
+            }
+            parser.parse(source, handler)
+        } catch (_: CharLimitReachedSaxException) {
+            truncated = true
+        }
+
+        if (sb.length > maxChars) {
+            truncated = true
+            sb.setLength(maxChars)
+        }
+        return sb.toString().trim() to truncated
+    }
+
+    private fun createHardenedSaxFactory(): SAXParserFactory {
+        return SAXParserFactory.newInstance().apply {
+            isNamespaceAware = false
+            isValidating = false
+            runCatching { setFeature("http://apache.org/xml/features/disallow-doctype-decl", true) }
+            runCatching { setFeature("http://xml.org/sax/features/external-general-entities", false) }
+            runCatching { setFeature("http://xml.org/sax/features/external-parameter-entities", false) }
+            runCatching { setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false) }
+            runCatching { isXIncludeAware = false }
+        }
     }
 }

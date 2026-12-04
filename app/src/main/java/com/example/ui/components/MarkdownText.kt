@@ -679,23 +679,27 @@ private fun AnnotatedString.Builder.appendInlineMarkdown(
                 val parsedLink = parseMarkdownLinkAt(text, idx)
                 if (parsedLink != null) {
                     val (label, url, nextIdx) = parsedLink
-                    val linkStyle = TextLinkStyles(
-                        style = SpanStyle(
-                            color = QelionBlueBright,
-                            textDecoration = TextDecoration.Underline
+                    if (isSafeExternalUrl(url)) {
+                        val linkStyle = TextLinkStyles(
+                            style = SpanStyle(
+                                color = QelionBlueBright,
+                                textDecoration = TextDecoration.Underline
+                            )
                         )
-                    )
-                    val annotation = LinkAnnotation.Url(
-                        url = url,
-                        styles = linkStyle,
-                        linkInteractionListener = LinkInteractionListener { link ->
-                            val targetUrl = (link as? LinkAnnotation.Url)?.url ?: url
-                            if (isSafeExternalUrl(targetUrl)) {
-                                runCatching { uriHandler?.openUri(targetUrl) }
+                        val annotation = LinkAnnotation.Url(
+                            url = url,
+                            styles = linkStyle,
+                            linkInteractionListener = LinkInteractionListener { link ->
+                                val targetUrl = (link as? LinkAnnotation.Url)?.url ?: url
+                                if (isSafeExternalUrl(targetUrl)) {
+                                    runCatching { uriHandler?.openUri(targetUrl) }
+                                }
                             }
+                        )
+                        withLink(annotation) {
+                            appendInlineMarkdown(label, uriHandler, depth + 1)
                         }
-                    )
-                    withLink(annotation) {
+                    } else {
                         appendInlineMarkdown(label, uriHandler, depth + 1)
                     }
                     idx = nextIdx

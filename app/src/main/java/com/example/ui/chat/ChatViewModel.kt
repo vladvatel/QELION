@@ -7,6 +7,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.R
+import com.example.core.logging.LogRedactor
 import com.example.core.notifications.QelionNotificationHelper
 import com.example.data.ai.AiProvider
 import com.example.data.ai.AiProviderException
@@ -44,6 +45,7 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class ChatViewModel(
@@ -54,7 +56,17 @@ class ChatViewModel(
     private val contextManager: ContextManager,
     private val appPreferences: AppPreferences,
     private val currentFirebaseUser: FirebaseUser? = null,
-    private val localDatabase: QelionDatabase? = null
+    private val localDatabase: QelionDatabase? = null,
+    private val stringResolver: (Int) -> String = { resId -> application.getString(resId) },
+    private val hasNotificationPermissionProvider: () -> Boolean = {
+        QelionNotificationHelper.hasNotificationPermission(application)
+    },
+    private val replyNotifier: () -> Unit = {
+        QelionNotificationHelper.showReplyNotificationIfNeeded(application)
+    },
+    private val errorLogger: (String) -> Unit = { message ->
+        runCatching { Log.e(TAG, message) }
+    }
 ) : ViewModel() {
 
     companion object {
@@ -65,6 +77,7 @@ class ChatViewModel(
 
     private val syncCapable: CloudSyncCapable? = repository as? CloudSyncCapable
     private var isSigningOut = false
+    private val submissionLock = AtomicBoolean(false)
 
     private val _uiState = MutableStateFlow(
         ChatUiState(
@@ -102,12 +115,11 @@ class ChatViewModel(
                         )
                     }
                 } else {
+                    result.exceptionOrNull()?.let { err ->
+                        errorLogger("Cloud initialization/migration failed (${LogRedactor.summarizeThrowable(err)})")
+                    }
                     _uiState.update {
-                        it.copy(
-                            syncError = result.exceptionOrNull()?.localizedMessage
-                                ?.takeIf { msg -> msg.isNotBlank() }
-                                ?: application.getString(R.string.sync_error_generic)
-                        )
+                        it.copy(syncError = stringResolver(R.string.sync_error_generic))
                     }
                 }
             }
@@ -149,7 +161,7 @@ class ChatViewModel(
                         _uiState.update {
                             it.copy(
                                 conversations = conversations,
-                                activeConversationTitle = currentConv?.title,
+                                activeConversationTitle = currentConv?.title ?: it.activeConversationTitle,
                                 activeConversationSummary = currentConv?.summaryMemory
                             )
                         }
@@ -166,7 +178,6 @@ class ChatViewModel(
                         repository.observeMessages(convId)
                             .catch { error ->
                                 handleRepositoryFlowError(error)
-                                emit(emptyList())
                             }
                     }
                 }
@@ -198,14 +209,31 @@ class ChatViewModel(
             throw error
         }
         if (isSigningOut) return
-        Log.e(TAG, "Repository stream error", firestoreError ?: error)
+        errorLogger("Repository stream error (${LogRedactor.summarizeThrowable(firestoreError ?: error)})")
         _uiState.update {
             it.copy(
                 syncStatus = if (syncCapable != null) CloudSyncStatus.ERROR else it.syncStatus,
-                syncError = (firestoreError ?: error).localizedMessage
-                    ?.takeIf { msg -> msg.isNotBlank() }
-                    ?: application.getString(R.string.sync_error_generic)
+                syncError = stringResolver(R.string.sync_error_generic)
             )
+        }
+    }
+
+    private fun reportStorageFailure(messageResId: Int, error: Throwable?) {
+        if (error != null) {
+            errorLogger("Storage operation failed (${LogRedactor.summarizeThrowable(error)})")
+        }
+        _uiState.update {
+            it.copy(
+                syncStatus = if (syncCapable != null) CloudSyncStatus.ERROR else it.syncStatus,
+                syncError = stringResolver(messageResId)
+            )
+        }
+    }
+
+    private fun releaseSubmissionLock() {
+        submissionLock.set(false)
+        _uiState.update { state ->
+            if (state.isSending) state.copy(isSending = false) else state
         }
     }
 
@@ -220,8 +248,10 @@ class ChatViewModel(
         summarizationJob = null
         _uiState.update {
             it.copy(
+                isSending = false,
                 isGenerating = false,
                 streamingText = "",
+                thinkingStages = emptyList(),
                 isSummarizingMemory = false
             )
         }
@@ -251,18 +281,20 @@ class ChatViewModel(
                         memoryFacts = emptyList(),
                         memoryFactsCount = 0,
                         streamingText = "",
+                        isSending = false,
                         isGenerating = false
                     )
                 }
                 onComplete()
             } else {
+                result.exceptionOrNull()?.let { err ->
+                    errorLogger("Delete all cloud data failed (${LogRedactor.summarizeThrowable(err)})")
+                }
                 _uiState.update {
                     it.copy(
                         isDeletingCloudData = false,
                         syncStatus = CloudSyncStatus.ERROR,
-                        syncError = result.exceptionOrNull()?.localizedMessage
-                            ?.takeIf { msg -> msg.isNotBlank() }
-                            ?: application.getString(R.string.sync_error_generic)
+                        syncError = stringResolver(R.string.sync_error_generic)
                     )
                 }
             }
@@ -274,10 +306,13 @@ class ChatViewModel(
         appPreferences.markStartupChoiceCompleted()
         syncCapable?.let { cloud ->
             viewModelScope.launch {
-                cloud.syncPreferencesToCloud(
+                val res = cloud.syncPreferencesToCloud(
                     startupDestination = destination,
                     developerIntroShown = appPreferences.hasShownDeveloperIntroPrompt()
                 )
+                if (res.isFailure) {
+                    reportStorageFailure(R.string.sync_error_generic, res.exceptionOrNull())
+                }
             }
         }
         val shouldOpenLast = destination == StartupDestination.LAST_CONVERSATION &&
@@ -311,10 +346,13 @@ class ChatViewModel(
         appPreferences.markStartupChoiceCompleted()
         syncCapable?.let { cloud ->
             viewModelScope.launch {
-                cloud.syncPreferencesToCloud(
+                val res = cloud.syncPreferencesToCloud(
                     startupDestination = destination,
                     developerIntroShown = appPreferences.hasShownDeveloperIntroPrompt()
                 )
+                if (res.isFailure) {
+                    reportStorageFailure(R.string.sync_error_generic, res.exceptionOrNull())
+                }
             }
         }
         _uiState.update { it.copy(startupDestination = destination) }
@@ -331,6 +369,8 @@ class ChatViewModel(
                 messages = emptyList(),
                 generationError = null,
                 streamingText = "",
+                thinkingStages = emptyList(),
+                isSending = false,
                 isGenerating = false
             )
         }
@@ -348,6 +388,8 @@ class ChatViewModel(
                 activeConversationSummary = selected?.summaryMemory,
                 generationError = null,
                 streamingText = "",
+                thinkingStages = emptyList(),
+                isSending = false,
                 isGenerating = false
             )
         }
@@ -355,7 +397,10 @@ class ChatViewModel(
 
     fun renameConversation(conversationId: String, newTitle: String) {
         viewModelScope.launch {
-            repository.renameConversation(conversationId, newTitle)
+            val result = repository.renameConversation(conversationId, newTitle)
+            if (result.isFailure) {
+                reportStorageFailure(R.string.error_storage_rename, result.exceptionOrNull())
+            }
         }
     }
 
@@ -365,7 +410,11 @@ class ChatViewModel(
             if (wasActive) {
                 cancelActiveGeneration()
             }
-            repository.deleteConversation(conversationId)
+            val result = repository.deleteConversation(conversationId)
+            if (result.isFailure) {
+                reportStorageFailure(R.string.error_storage_delete_conversation, result.exceptionOrNull())
+                return@launch
+            }
             if (wasActive) {
                 activeConversationIdFlow.value = null
                 _uiState.update {
@@ -376,6 +425,8 @@ class ChatViewModel(
                         messages = emptyList(),
                         generationError = null,
                         streamingText = "",
+                        thinkingStages = emptyList(),
+                        isSending = false,
                         isGenerating = false
                     )
                 }
@@ -388,17 +439,23 @@ class ChatViewModel(
         val cleanValue = value.trim()
         if (cleanKey.isEmpty() || cleanValue.isEmpty()) return
         viewModelScope.launch {
-            repository.saveMemoryFact(
+            val result = repository.saveMemoryFact(
                 key = cleanKey,
                 value = cleanValue,
                 sourceConversationId = activeConversationIdFlow.value
             )
+            if (result.isFailure) {
+                reportStorageFailure(R.string.error_storage_memory_save, result.exceptionOrNull())
+            }
         }
     }
 
     fun deleteMemoryFact(factId: String) {
         viewModelScope.launch {
-            repository.deleteMemoryFact(factId)
+            val result = repository.deleteMemoryFact(factId)
+            if (result.isFailure) {
+                reportStorageFailure(R.string.error_storage_memory_delete, result.exceptionOrNull())
+            }
         }
     }
 
@@ -414,7 +471,11 @@ class ChatViewModel(
     fun clearActiveConversationSummary() {
         val conversationId = activeConversationIdFlow.value ?: return
         viewModelScope.launch {
-            repository.updateConversationSummary(conversationId, null)
+            val result = repository.updateConversationSummary(conversationId, null)
+            if (result.isFailure) {
+                reportStorageFailure(R.string.error_storage_summary_update, result.exceptionOrNull())
+                return@launch
+            }
             _uiState.update {
                 if (it.activeConversationId == conversationId) {
                     it.copy(activeConversationSummary = null)
@@ -434,6 +495,7 @@ class ChatViewModel(
     }
 
     fun attachDocument(uri: Uri) {
+        if (_uiState.value.isSending || _uiState.value.isGenerating) return
         viewModelScope.launch {
             _uiState.update { it.copy(isProcessingDocument = true, documentError = null) }
             when (val result = documentExtractor.extract(uri)) {
@@ -459,6 +521,7 @@ class ChatViewModel(
     }
 
     fun removeAttachedDocument() {
+        if (_uiState.value.isSending || _uiState.value.isGenerating) return
         _uiState.update { it.copy(attachedDocument = null, documentError = null) }
     }
 
@@ -482,162 +545,301 @@ class ChatViewModel(
     }
 
     fun sendMessage(overridePrompt: String? = null) {
-        if (_uiState.value.isGenerating) return
+        val snapshotState = _uiState.value
+        if (snapshotState.isGenerating || snapshotState.isSending || snapshotState.isProcessingDocument) {
+            return
+        }
 
-        val rawText = (overridePrompt ?: _uiState.value.inputText).trim()
-        val pendingDoc = _uiState.value.attachedDocument
+        val rawText = (overridePrompt ?: snapshotState.inputText).trim()
+        val pendingDoc = snapshotState.attachedDocument
         if (rawText.isEmpty() && pendingDoc == null) return
+
+        // Synchronous atomic lock prevents rapid double-taps before the first suspension point.
+        if (!submissionLock.compareAndSet(false, true)) return
 
         val effectiveUserText = rawText.ifEmpty {
             "Analizează documentul atașat și oferă un rezumat clar al punctelor principale."
         }
 
+        _uiState.update {
+            it.copy(
+                isSending = true,
+                syncError = null,
+                generationError = null
+            )
+        }
+
         generationJob = viewModelScope.launch {
-            val existingConvId = activeConversationIdFlow.value
-            val conversation = if (existingConvId == null) {
-                val derivedTitle = contextManager.deriveConversationTitle(effectiveUserText, pendingDoc)
-                val created = repository.createConversation(derivedTitle)
-                activeConversationIdFlow.value = created.id
+            try {
+                val existingConvId = activeConversationIdFlow.value
+                var createdNewConversation = false
+                val conversation = if (existingConvId == null) {
+                    val derivedTitle = contextManager.deriveConversationTitle(effectiveUserText, pendingDoc)
+                    val createdResult = repository.createConversation(derivedTitle)
+                    if (createdResult.isFailure) {
+                        reportStorageFailure(
+                            R.string.error_storage_create_conversation,
+                            createdResult.exceptionOrNull()
+                        )
+                        return@launch
+                    }
+                    createdNewConversation = true
+                    createdResult.getOrThrow()
+                } else {
+                    val existingResult = repository.getConversation(existingConvId)
+                    if (existingResult.isFailure) {
+                        reportStorageFailure(
+                            R.string.error_storage_read_conversation,
+                            existingResult.exceptionOrNull()
+                        )
+                        return@launch
+                    }
+                    val found = existingResult.getOrNull()
+                    if (found == null) {
+                        reportStorageFailure(R.string.error_storage_conversation_not_found, null)
+                        return@launch
+                    }
+                    found
+                }
+
+                val conversationId = conversation.id
+
+                val priorMessages = if (createdNewConversation) {
+                    emptyList()
+                } else {
+                    val historyResult = repository.getMessagesSnapshot(conversationId)
+                    if (historyResult.isFailure) {
+                        reportStorageFailure(
+                            R.string.error_storage_read_history,
+                            historyResult.exceptionOrNull()
+                        )
+                        return@launch
+                    }
+                    historyResult.getOrThrow()
+                }
+
+                val memoryFactsResult = repository.getMemoryFactsSnapshot()
+                if (memoryFactsResult.isFailure) {
+                    if (createdNewConversation) {
+                        runCatching { repository.deleteConversation(conversationId) }
+                    }
+                    reportStorageFailure(
+                        R.string.error_storage_read_memory,
+                        memoryFactsResult.exceptionOrNull()
+                    )
+                    return@launch
+                }
+                val memoryFacts = memoryFactsResult.getOrThrow()
+
+                val userMessage = ChatMessage(
+                    id = UUID.randomUUID().toString(),
+                    conversationId = conversationId,
+                    role = MessageRole.USER,
+                    content = effectiveUserText,
+                    attachmentName = pendingDoc?.fileName,
+                    attachmentFormat = pendingDoc?.format,
+                    attachmentContent = pendingDoc?.extractedText,
+                    createdAt = System.currentTimeMillis()
+                )
+                val saveUserResult = repository.saveMessage(userMessage)
+                if (saveUserResult.isFailure) {
+                    if (createdNewConversation) {
+                        runCatching { repository.deleteConversation(conversationId) }
+                    }
+                    // Keep inputText and attachedDocument intact so user draft is never lost!
+                    reportStorageFailure(
+                        R.string.error_storage_save_message,
+                        saveUserResult.exceptionOrNull()
+                    )
+                    return@launch
+                }
+
+                if (createdNewConversation) {
+                    activeConversationIdFlow.value = conversation.id
+                }
+
+                val shouldIncludeDevIntro = !appPreferences.hasShownDeveloperIntroPrompt()
+                val requestCount = appPreferences.incrementAndGetRequestCount()
+                val shouldPromptNotifications = requestCount > 0 &&
+                    requestCount % 10 == 0 &&
+                    !hasNotificationPermissionProvider()
+
+                val plannedStages = ThinkingStagePlanner.planStages(
+                    userPrompt = effectiveUserText,
+                    attachedDocument = pendingDoc,
+                    hasContextMemory = memoryFacts.isNotEmpty() || priorMessages.size >= 4,
+                    webSearchAvailable = aiProvider.supportsWebSearch
+                )
+
                 _uiState.update {
                     it.copy(
-                        activeConversationId = created.id,
-                        activeConversationTitle = created.title,
-                        activeConversationSummary = created.summaryMemory
+                        activeConversationId = conversation.id,
+                        activeConversationTitle = if (createdNewConversation) conversation.title else it.activeConversationTitle,
+                        activeConversationSummary = if (createdNewConversation) conversation.summaryMemory else it.activeConversationSummary,
+                        inputText = if (overridePrompt == null) "" else it.inputText,
+                        attachedDocument = null,
+                        documentError = null,
+                        generationError = null,
+                        isSending = false,
+                        isGenerating = true,
+                        streamingText = "",
+                        thinkingStages = plannedStages,
+                        showNotificationPromptBar = it.showNotificationPromptBar || shouldPromptNotifications
                     )
                 }
-                created
-            } else {
-                repository.getConversation(existingConvId)
-            }
 
-            val conversationId = conversation?.id ?: activeConversationIdFlow.value ?: return@launch
-
-            val priorMessages = repository.getMessagesSnapshot(conversationId)
-            val memoryFacts = repository.getMemoryFactsSnapshot()
-            val shouldIncludeDevIntro = !appPreferences.hasShownDeveloperIntroPrompt()
-
-            val requestCount = appPreferences.incrementAndGetRequestCount()
-            val shouldPromptNotifications = requestCount > 0 &&
-                requestCount % 10 == 0 &&
-                !QelionNotificationHelper.hasNotificationPermission(application)
-
-            val plannedStages = ThinkingStagePlanner.planStages(
-                userPrompt = effectiveUserText,
-                attachedDocument = pendingDoc,
-                hasContextMemory = memoryFacts.isNotEmpty() || priorMessages.size >= 4
-            )
-
-            val userMessage = ChatMessage(
-                id = UUID.randomUUID().toString(),
-                conversationId = conversationId,
-                role = MessageRole.USER,
-                content = effectiveUserText,
-                attachmentName = pendingDoc?.fileName,
-                attachmentFormat = pendingDoc?.format,
-                attachmentContent = pendingDoc?.extractedText,
-                createdAt = System.currentTimeMillis()
-            )
-            repository.saveMessage(userMessage)
-
-            _uiState.update {
-                it.copy(
-                    inputText = if (overridePrompt == null) "" else it.inputText,
-                    attachedDocument = null,
-                    documentError = null,
-                    generationError = null,
-                    isGenerating = true,
-                    streamingText = "",
-                    thinkingStages = plannedStages,
-                    showNotificationPromptBar = it.showNotificationPromptBar || shouldPromptNotifications
+                val contextWindow = contextManager.buildContextWindow(
+                    conversation = conversation,
+                    messages = priorMessages,
+                    memoryFacts = memoryFacts,
+                    pendingUserText = effectiveUserText,
+                    pendingDocument = pendingDoc,
+                    includeDeveloperIntroQuestion = shouldIncludeDevIntro
                 )
+
+                streamAssistantReply(
+                    conversationId = conversationId,
+                    referenceContext = contextWindow.untrustedReferenceContext,
+                    includeDeveloperIntroQuestion = contextWindow.includeDeveloperIntroQuestion,
+                    history = contextWindow.history,
+                    prompt = contextWindow.currentPrompt
+                )
+            } finally {
+                releaseSubmissionLock()
             }
-
-            val contextWindow = contextManager.buildContextWindow(
-                conversation = conversation,
-                messages = priorMessages,
-                memoryFacts = memoryFacts,
-                pendingUserText = effectiveUserText,
-                pendingDocument = pendingDoc,
-                includeDeveloperIntroQuestion = shouldIncludeDevIntro
-            )
-
-            streamAssistantReply(
-                conversationId = conversationId,
-                systemAddendum = contextWindow.systemAddendum,
-                history = contextWindow.history,
-                prompt = contextWindow.currentPrompt,
-                appendDeveloperIntroIfMissing = shouldIncludeDevIntro
-            )
         }
     }
 
     fun retryLastTurn() {
-        if (_uiState.value.isGenerating) return
+        val snapshotState = _uiState.value
+        if (snapshotState.isGenerating || snapshotState.isSending) return
         val conversationId = activeConversationIdFlow.value ?: return
 
+        if (!submissionLock.compareAndSet(false, true)) return
+
+        _uiState.update { it.copy(isSending = true, syncError = null) }
+
         generationJob = viewModelScope.launch {
-            val snapshot = repository.getMessagesSnapshot(conversationId)
-            val lastMessage = snapshot.lastOrNull()
-            if (lastMessage != null && lastMessage.isError) {
-                repository.deleteMessage(lastMessage.id)
-            }
+            try {
+                val snapshotResult = repository.getMessagesSnapshot(conversationId)
+                if (snapshotResult.isFailure) {
+                    reportStorageFailure(
+                        R.string.error_storage_read_history,
+                        snapshotResult.exceptionOrNull()
+                    )
+                    return@launch
+                }
+                val snapshot = snapshotResult.getOrThrow()
+                val lastMessage = snapshot.lastOrNull()
+                if (lastMessage != null && lastMessage.isError) {
+                    val delRes = repository.deleteMessage(conversationId, lastMessage.id)
+                    if (delRes.isFailure) {
+                        reportStorageFailure(
+                            R.string.error_storage_delete_message,
+                            delRes.exceptionOrNull()
+                        )
+                        return@launch
+                    }
+                }
 
-            val cleanMessages = repository.getMessagesSnapshot(conversationId)
-            val lastUserIndex = cleanMessages.indexOfLast { it.role == MessageRole.USER }
-            if (lastUserIndex < 0) {
-                _uiState.update { it.copy(generationError = null) }
-                return@launch
-            }
+                val cleanResult = repository.getMessagesSnapshot(conversationId)
+                if (cleanResult.isFailure) {
+                    reportStorageFailure(
+                        R.string.error_storage_read_history,
+                        cleanResult.exceptionOrNull()
+                    )
+                    return@launch
+                }
+                val cleanMessages = cleanResult.getOrThrow()
+                val lastUserIndex = cleanMessages.indexOfLast { it.role == MessageRole.USER }
+                if (lastUserIndex < 0) {
+                    _uiState.update { it.copy(generationError = null) }
+                    return@launch
+                }
 
-            for (i in (lastUserIndex + 1) until cleanMessages.size) {
-                repository.deleteMessage(cleanMessages[i].id)
-            }
+                for (i in (lastUserIndex + 1) until cleanMessages.size) {
+                    val delRes = repository.deleteMessage(conversationId, cleanMessages[i].id)
+                    if (delRes.isFailure) {
+                        reportStorageFailure(
+                            R.string.error_storage_delete_message,
+                            delRes.exceptionOrNull()
+                        )
+                        return@launch
+                    }
+                }
 
-            val targetUserMsg = cleanMessages[lastUserIndex]
-            val priorMessages = cleanMessages.subList(0, lastUserIndex)
-            val conversation = repository.getConversation(conversationId)
-            val memoryFacts = repository.getMemoryFactsSnapshot()
-            val shouldIncludeDevIntro = !appPreferences.hasShownDeveloperIntroPrompt()
+                val targetUserMsg = cleanMessages[lastUserIndex]
+                val priorMessages = cleanMessages.subList(0, lastUserIndex)
 
-            val prompt = contextManager.buildPromptForMessage(
-                userText = targetUserMsg.content,
-                attachmentName = targetUserMsg.attachmentName,
-                attachmentFormatLabel = targetUserMsg.attachmentFormat?.label,
-                attachmentContent = targetUserMsg.attachmentContent
-            )
+                val convResult = repository.getConversation(conversationId)
+                if (convResult.isFailure) {
+                    reportStorageFailure(
+                        R.string.error_storage_read_conversation,
+                        convResult.exceptionOrNull()
+                    )
+                    return@launch
+                }
+                val conversation = convResult.getOrNull()
+                if (conversation == null) {
+                    reportStorageFailure(R.string.error_storage_conversation_not_found, null)
+                    return@launch
+                }
 
-            val contextWindow = contextManager.buildContextWindow(
-                conversation = conversation,
-                messages = priorMessages,
-                memoryFacts = memoryFacts,
-                pendingUserText = targetUserMsg.content,
-                pendingDocument = null,
-                includeDeveloperIntroQuestion = shouldIncludeDevIntro
-            )
+                val factsResult = repository.getMemoryFactsSnapshot()
+                if (factsResult.isFailure) {
+                    reportStorageFailure(
+                        R.string.error_storage_read_memory,
+                        factsResult.exceptionOrNull()
+                    )
+                    return@launch
+                }
+                val memoryFacts = factsResult.getOrThrow()
+                val shouldIncludeDevIntro = !appPreferences.hasShownDeveloperIntroPrompt()
 
-            val plannedStages = ThinkingStagePlanner.planStages(
-                userPrompt = targetUserMsg.content,
-                attachedDocument = null,
-                hasContextMemory = memoryFacts.isNotEmpty() || priorMessages.size >= 4,
-                hasAttachment = targetUserMsg.attachmentName != null
-            )
-
-            _uiState.update {
-                it.copy(
-                    generationError = null,
-                    isGenerating = true,
-                    streamingText = "",
-                    thinkingStages = plannedStages
+                val prompt = contextManager.buildPromptForMessage(
+                    userText = targetUserMsg.content,
+                    attachmentName = targetUserMsg.attachmentName,
+                    attachmentFormatLabel = targetUserMsg.attachmentFormat?.label,
+                    attachmentContent = targetUserMsg.attachmentContent
                 )
-            }
 
-            streamAssistantReply(
-                conversationId = conversationId,
-                systemAddendum = contextWindow.systemAddendum,
-                history = contextWindow.history,
-                prompt = prompt,
-                appendDeveloperIntroIfMissing = shouldIncludeDevIntro
-            )
+                val contextWindow = contextManager.buildContextWindow(
+                    conversation = conversation,
+                    messages = priorMessages,
+                    memoryFacts = memoryFacts,
+                    pendingUserText = targetUserMsg.content,
+                    pendingDocument = null,
+                    includeDeveloperIntroQuestion = shouldIncludeDevIntro
+                )
+
+                val plannedStages = ThinkingStagePlanner.planStages(
+                    userPrompt = targetUserMsg.content,
+                    attachedDocument = null,
+                    hasContextMemory = memoryFacts.isNotEmpty() || priorMessages.size >= 4,
+                    hasAttachment = targetUserMsg.attachmentName != null,
+                    webSearchAvailable = aiProvider.supportsWebSearch
+                )
+
+                _uiState.update {
+                    it.copy(
+                        generationError = null,
+                        isSending = false,
+                        isGenerating = true,
+                        streamingText = "",
+                        thinkingStages = plannedStages
+                    )
+                }
+
+                streamAssistantReply(
+                    conversationId = conversationId,
+                    referenceContext = contextWindow.untrustedReferenceContext,
+                    includeDeveloperIntroQuestion = contextWindow.includeDeveloperIntroQuestion,
+                    history = contextWindow.history,
+                    prompt = prompt
+                )
+            } finally {
+                releaseSubmissionLock()
+            }
         }
     }
 
@@ -647,7 +849,7 @@ class ChatViewModel(
         cancelActiveGeneration()
         if (partialText.isNotBlank() && conversationId != null) {
             viewModelScope.launch {
-                repository.saveMessage(
+                val res = repository.saveMessage(
                     ChatMessage(
                         id = UUID.randomUUID().toString(),
                         conversationId = conversationId,
@@ -656,10 +858,14 @@ class ChatViewModel(
                         createdAt = System.currentTimeMillis()
                     )
                 )
+                if (res.isFailure) {
+                    reportStorageFailure(R.string.error_storage_save_reply, res.exceptionOrNull())
+                }
             }
         }
         _uiState.update {
             it.copy(
+                isSending = false,
                 isGenerating = false,
                 streamingText = "",
                 thinkingStages = emptyList()
@@ -670,21 +876,23 @@ class ChatViewModel(
     private fun cancelActiveGeneration() {
         generationJob?.cancel()
         generationJob = null
+        submissionLock.set(false)
     }
 
     private suspend fun streamAssistantReply(
         conversationId: String,
-        systemAddendum: String?,
+        referenceContext: String?,
+        includeDeveloperIntroQuestion: Boolean,
         history: List<ContextTurn>,
-        prompt: String,
-        appendDeveloperIntroIfMissing: Boolean
+        prompt: String
     ) {
         try {
             var completedText: String? = null
             aiProvider.streamReply(
-                systemAddendum = systemAddendum,
+                referenceContext = referenceContext,
                 history = history,
-                userPrompt = prompt
+                userPrompt = prompt,
+                includeDeveloperIntroQuestion = includeDeveloperIntroQuestion
             ).collect { event ->
                 when (event) {
                     is AiStreamEvent.Delta -> {
@@ -704,12 +912,7 @@ class ChatViewModel(
 
             val rawFinal = (completedText ?: _uiState.value.streamingText).trim()
             if (rawFinal.isNotBlank()) {
-                val finalText = if (appendDeveloperIntroIfMissing) {
-                    appPreferences.markDeveloperIntroPromptShown()
-                    syncCapable?.syncPreferencesToCloud(
-                        startupDestination = appPreferences.getStartupDestination(),
-                        developerIntroShown = true
-                    )
+                val finalText = if (includeDeveloperIntroQuestion) {
                     if (rawFinal.contains(DefaultContextManager.DEVELOPER_INTRO_QUESTION, ignoreCase = true)) {
                         rawFinal
                     } else {
@@ -719,7 +922,7 @@ class ChatViewModel(
                     rawFinal
                 }
 
-                repository.saveMessage(
+                val saveReplyResult = repository.saveMessage(
                     ChatMessage(
                         id = UUID.randomUUID().toString(),
                         conversationId = conversationId,
@@ -728,11 +931,23 @@ class ChatViewModel(
                         createdAt = System.currentTimeMillis()
                     )
                 )
-                QelionNotificationHelper.showReplyNotificationIfNeeded(application)
-                scheduleAutoSummarization(conversationId)
+                if (saveReplyResult.isFailure) {
+                    reportStorageFailure(R.string.error_storage_save_reply, saveReplyResult.exceptionOrNull())
+                } else {
+                    if (includeDeveloperIntroQuestion) {
+                        appPreferences.markDeveloperIntroPromptShown()
+                        syncCapable?.syncPreferencesToCloud(
+                            startupDestination = appPreferences.getStartupDestination(),
+                            developerIntroShown = true
+                        )
+                    }
+                    replyNotifier()
+                    scheduleAutoSummarization(conversationId)
+                }
             }
             _uiState.update {
                 it.copy(
+                    isSending = false,
                     isGenerating = false,
                     streamingText = "",
                     thinkingStages = emptyList(),
@@ -742,13 +957,11 @@ class ChatViewModel(
         } catch (e: CancellationException) {
             throw e
         } catch (e: AiProviderException) {
-            Log.e(TAG, "AI provider error", e)
+            errorLogger("AI provider error (${LogRedactor.summarizeThrowable(e)})")
             handleGenerationFailure(conversationId, e.message)
         } catch (e: Exception) {
-            Log.e(TAG, "Unexpected generation error", e)
-            val msg = e.localizedMessage?.takeIf { it.isNotBlank() }
-                ?: application.getString(R.string.error_generic)
-            handleGenerationFailure(conversationId, msg)
+            errorLogger("Unexpected generation error (${LogRedactor.summarizeThrowable(e)})")
+            handleGenerationFailure(conversationId, stringResolver(R.string.error_generic))
         }
     }
 
@@ -760,8 +973,23 @@ class ChatViewModel(
     }
 
     private suspend fun runSummarization(conversationId: String, force: Boolean) {
-        val conversation = repository.getConversation(conversationId) ?: return
-        val validMessages = repository.getMessagesSnapshot(conversationId)
+        val convResult = repository.getConversation(conversationId)
+        if (convResult.isFailure) {
+            if (force) {
+                reportStorageFailure(R.string.error_storage_read_conversation, convResult.exceptionOrNull())
+            }
+            return
+        }
+        val conversation = convResult.getOrNull() ?: return
+
+        val messagesResult = repository.getMessagesSnapshot(conversationId)
+        if (messagesResult.isFailure) {
+            if (force) {
+                reportStorageFailure(R.string.error_storage_read_history, messagesResult.exceptionOrNull())
+            }
+            return
+        }
+        val validMessages = messagesResult.getOrThrow()
             .filter { !it.isError && it.content.isNotBlank() }
 
         val totalChars = validMessages.sumOf { it.content.length + (it.attachmentContent?.length ?: 0) }
@@ -782,7 +1010,13 @@ class ChatViewModel(
                 messagesToSummarize = turnsToSummarize
             )
             if (!summary.isNullOrBlank()) {
-                repository.updateConversationSummary(conversationId, summary)
+                val updateRes = repository.updateConversationSummary(conversationId, summary)
+                if (updateRes.isFailure) {
+                    if (force) {
+                        reportStorageFailure(R.string.error_storage_summary_update, updateRes.exceptionOrNull())
+                    }
+                    return
+                }
                 _uiState.update { state ->
                     if (state.activeConversationId == conversationId) {
                         state.copy(activeConversationSummary = summary)
@@ -797,7 +1031,7 @@ class ChatViewModel(
     }
 
     private suspend fun handleGenerationFailure(conversationId: String, errorMessage: String) {
-        repository.saveMessage(
+        val saveErrRes = repository.saveMessage(
             ChatMessage(
                 id = UUID.randomUUID().toString(),
                 conversationId = conversationId,
@@ -807,8 +1041,12 @@ class ChatViewModel(
                 isError = true
             )
         )
+        if (saveErrRes.isFailure) {
+            reportStorageFailure(R.string.error_storage_save_reply, saveErrRes.exceptionOrNull())
+        }
         _uiState.update {
             it.copy(
+                isSending = false,
                 isGenerating = false,
                 streamingText = "",
                 thinkingStages = emptyList(),

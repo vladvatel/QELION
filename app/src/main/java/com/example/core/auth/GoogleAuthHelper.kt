@@ -10,6 +10,7 @@ import androidx.credentials.CustomCredential
 import androidx.credentials.GetCredentialRequest
 import androidx.credentials.exceptions.GetCredentialCancellationException
 import com.example.R
+import com.example.core.logging.LogRedactor
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
@@ -127,13 +128,13 @@ fun onGoogleSignInClicked(
                 onAuthError(context.getString(R.string.auth_error_generic))
             }
         } catch (e: GetCredentialCancellationException) {
-            Log.w(AUTH_TAG, "Google Sign-In flow cancelled or dismissed: ${e.message}", e)
+            Log.w(AUTH_TAG, "Google Sign-In flow cancelled (${e::class.java.simpleName})")
             onAuthCancelled()
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e(AUTH_TAG, "Google Sign-In failed", e)
-            onAuthError(e.localizedMessage ?: context.getString(R.string.auth_error_generic))
+            Log.e(AUTH_TAG, "Google Sign-In failed (${LogRedactor.summarizeThrowable(e)})")
+            onAuthError(context.getString(R.string.auth_error_generic))
         }
     }
 }
@@ -149,12 +150,12 @@ fun signOut(
             try {
                 beforeSignOut()
             } catch (e: Exception) {
-                Log.w(AUTH_TAG, "Pre-sign-out cleanup warning: ${e.message}")
+                Log.w(AUTH_TAG, "Pre-sign-out cleanup warning (${LogRedactor.summarizeThrowable(e)})")
             }
             try {
                 credentialManager.clearCredentialState(ClearCredentialStateRequest())
             } catch (e: Exception) {
-                Log.w(AUTH_TAG, "Failed to clear credential state: ${e.message}")
+                Log.w(AUTH_TAG, "Failed to clear credential state (${LogRedactor.summarizeThrowable(e)})")
             } finally {
                 Firebase.auth.signOut()
                 onSignOutComplete()

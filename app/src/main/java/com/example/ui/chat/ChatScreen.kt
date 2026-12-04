@@ -726,6 +726,7 @@ private fun ChatWorkspace(
                     isProcessingDocument = uiState.isProcessingDocument,
                     documentError = uiState.documentError,
                     isGenerating = uiState.isGenerating,
+                    isSending = uiState.isSending,
                     onInputTextChange = onInputChange,
                     onAttachClick = onAttachClick,
                     onRemoveAttachment = onRemoveAttachment,

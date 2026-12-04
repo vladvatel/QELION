@@ -69,9 +69,11 @@ fun ComposerBar(
     onDismissDocumentError: () -> Unit,
     onSendClick: () -> Unit,
     onStopClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    isSending: Boolean = false
 ) {
-    val canSend = !isGenerating && !isProcessingDocument &&
+    val isBusy = isGenerating || isSending
+    val canSend = !isBusy && !isProcessingDocument &&
         (inputText.isNotBlank() || attachedDocument != null)
 
     Column(
@@ -150,7 +152,8 @@ fun ComposerBar(
                 } else if (attachedDocument != null) {
                     AttachedDocumentChip(
                         document = attachedDocument,
-                        onRemove = onRemoveAttachment
+                        onRemove = onRemoveAttachment,
+                        enabled = !isBusy
                     )
                 }
             }
@@ -161,7 +164,7 @@ fun ComposerBar(
             ) {
                 IconButton(
                     onClick = onAttachClick,
-                    enabled = !isProcessingDocument && !isGenerating,
+                    enabled = !isProcessingDocument && !isBusy,
                     modifier = Modifier
                         .minimumInteractiveComponentSize()
                         .testTag("attach_document_button")
@@ -169,7 +172,7 @@ fun ComposerBar(
                     Icon(
                         imageVector = Icons.Outlined.AttachFile,
                         contentDescription = stringResource(R.string.cd_attach_document),
-                        tint = if (!isProcessingDocument && !isGenerating) QelionTextSecondary else QelionTextTertiary
+                        tint = if (!isProcessingDocument && !isBusy) QelionTextSecondary else QelionTextTertiary
                     )
                 }
 
@@ -258,7 +261,8 @@ fun ComposerBar(
 @Composable
 private fun AttachedDocumentChip(
     document: AttachedDocument,
-    onRemove: () -> Unit
+    onRemove: () -> Unit,
+    enabled: Boolean = true
 ) {
     Row(
         modifier = Modifier
@@ -323,6 +327,7 @@ private fun AttachedDocumentChip(
 
         IconButton(
             onClick = onRemove,
+            enabled = enabled,
             modifier = Modifier
                 .minimumInteractiveComponentSize()
                 .testTag("remove_attachment_button")
@@ -330,7 +335,7 @@ private fun AttachedDocumentChip(
             Icon(
                 imageVector = Icons.Outlined.Close,
                 contentDescription = stringResource(R.string.cd_remove_attachment),
-                tint = QelionTextSecondary,
+                tint = if (enabled) QelionTextSecondary else QelionTextTertiary,
                 modifier = Modifier.size(18.dp)
             )
         }

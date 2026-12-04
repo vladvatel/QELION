@@ -25,6 +25,7 @@ data class ChatUiState(
     val attachedDocument: AttachedDocument? = null,
     val isProcessingDocument: Boolean = false,
     val documentError: String? = null,
+    val isSending: Boolean = false,
     val isGenerating: Boolean = false,
     val streamingText: String = "",
     val thinkingStages: List<String> = emptyList(),

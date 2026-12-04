@@ -4,6 +4,7 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Transaction
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -41,8 +42,17 @@ interface ConversationDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertMessage(message: MessageEntity)
 
+    @Transaction
+    suspend fun saveMessageAndTouchConversation(message: MessageEntity) {
+        upsertMessage(message)
+        touchConversation(message.conversationId, message.createdAt)
+    }
+
     @Query("DELETE FROM messages WHERE id = :messageId")
     suspend fun deleteMessage(messageId: String)
+
+    @Query("DELETE FROM messages WHERE conversationId = :conversationId AND id = :messageId")
+    suspend fun deleteMessageInConversation(conversationId: String, messageId: String)
 }
 
 @Dao

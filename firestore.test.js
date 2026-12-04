@@ -183,6 +183,30 @@ test("Owner can create, list, rename, summarize, and delete conversations and me
       })
   );
 
+  // Atomic batch write matching saveMessage(): create message + update conversation metadata
+  const batch = aliceDb.batch();
+  const batchMsgRef = aliceDb.collection("users").doc(ALICE_UID)
+    .collection("conversations").doc(convId)
+    .collection("messages").doc("msg-batch-2");
+  const convRef = aliceDb.collection("users").doc(ALICE_UID)
+    .collection("conversations").doc(convId);
+  const batchTs = new Date(Date.now() - 500);
+  batch.set(batchMsgRef, {
+    userId: ALICE_UID,
+    conversationId: convId,
+    role: "ASSISTANT",
+    content: "Rezumat generat.",
+    clientCreatedAt: 2500,
+    failed: false,
+    createdAt: batchTs,
+    updatedAt: batchTs,
+  });
+  batch.update(convRef, {
+    clientUpdatedAt: 2500,
+    updatedAt: batchTs,
+  });
+  await assertSucceeds(batch.commit());
+
   // Ordered queries matching Kotlin repository succeed
   await assertSucceeds(
     aliceDb.collection("users").doc(ALICE_UID)
