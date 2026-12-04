@@ -1,0 +1,197 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated user account metadata and synced QELION preferences.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the user."
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Display name from Google Sign-In."
+        },
+        "email": {
+          "type": "string",
+          "description": "Email address from Google Sign-In."
+        },
+        "photoUrl": {
+          "type": "string",
+          "description": "Profile photo URL from Google Sign-In."
+        },
+        "startupDestination": {
+          "type": "string",
+          "enum": ["NEW_CHAT", "LAST_CONVERSATION"],
+          "description": "Preferred screen on cold app launch."
+        },
+        "developerIntroShown": {
+          "type": "boolean",
+          "description": "Whether the post-install Vlad Vațel intro prompt has been shown."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": ["userId", "startupDestination", "developerIntroShown", "createdAt", "updatedAt"]
+    },
+    "Conversation": {
+      "title": "Conversation",
+      "description": "A user's chat conversation thread with optional summary memory.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "title": {
+          "type": "string",
+          "description": "Conversation title."
+        },
+        "summaryMemory": {
+          "type": "string",
+          "description": "Optional rolling conversation summary for context window."
+        },
+        "clientCreatedAt": {
+          "type": "integer",
+          "description": "Client creation epoch milliseconds for ordering."
+        },
+        "clientUpdatedAt": {
+          "type": "integer",
+          "description": "Client last activity epoch milliseconds for sorting."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": ["userId", "title", "clientCreatedAt", "clientUpdatedAt", "createdAt", "updatedAt"]
+    },
+    "ChatMessage": {
+      "title": "ChatMessage",
+      "description": "A single message turn inside a user's conversation.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "conversationId": {
+          "type": "string",
+          "description": "Parent conversation ID."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["USER", "ASSISTANT"],
+          "description": "Message author role."
+        },
+        "content": {
+          "type": "string",
+          "description": "Message text or markdown content."
+        },
+        "attachmentName": {
+          "type": "string",
+          "description": "Optional attached document filename."
+        },
+        "attachmentFormat": {
+          "type": "string",
+          "enum": ["PDF", "TXT", "DOCX", "MARKDOWN"],
+          "description": "Optional attached document format."
+        },
+        "attachmentContent": {
+          "type": "string",
+          "description": "Optional extracted document text."
+        },
+        "clientCreatedAt": {
+          "type": "integer",
+          "description": "Client creation epoch milliseconds for chronological ordering."
+        },
+        "failed": {
+          "type": "boolean",
+          "description": "Whether this message represents a failed generation error."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": ["userId", "conversationId", "role", "content", "clientCreatedAt", "failed", "createdAt", "updatedAt"]
+    },
+    "MemoryFact": {
+      "title": "MemoryFact",
+      "description": "Persistent cross-conversation memory fact owned by a user.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "factKey": {
+          "type": "string",
+          "description": "Fact label or category."
+        },
+        "factValue": {
+          "type": "string",
+          "description": "Fact content."
+        },
+        "sourceConversationId": {
+          "type": "string",
+          "description": "Optional originating conversation ID."
+        },
+        "clientUpdatedAt": {
+          "type": "integer",
+          "description": "Client update epoch milliseconds for sorting."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": ["userId", "factKey", "factValue", "clientUpdatedAt", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private profile and synced startup/intro preferences for the authenticated user."
+    },
+    "/users/{userId}/conversations/{conversationId}": {
+      "schema": { "$ref": "#/entities/Conversation" },
+      "description": "Cloud-synced conversations belonging to the authenticated user."
+    },
+    "/users/{userId}/conversations/{conversationId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessage" },
+      "description": "Messages belonging to a specific conversation."
+    },
+    "/users/{userId}/memoryFacts/{factId}": {
+      "schema": { "$ref": "#/entities/MemoryFact" },
+      "description": "Cloud-synced long-term memory facts belonging to the authenticated user."
+    }
+  }
+}

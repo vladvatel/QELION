@@ -1,0 +1,6 @@
+{
+  "name": "QELION",
+  "description": "Asistent AI conversațional nativ Android cu analiză de documente și memorie locală.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

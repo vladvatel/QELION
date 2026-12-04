@@ -1,0 +1,6 @@
+{
+  "name": "QELION",
+  "description": "Asistent IA conversațional nativ Android cu analiză de documente și memorie locală. Dezvoltat de Vlad Vațel.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

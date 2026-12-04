@@ -1,0 +1,159 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">QELION</string>
+    <string name="app_version">v1.0</string>
+    <string name="brand_subtitle">Dezvoltat de Vlad Vațel</string>
+
+    <!-- Navigație & Istoric -->
+    <string name="cd_open_history">Deschide istoricul conversațiilor</string>
+    <string name="cd_new_conversation">Conversație nouă</string>
+    <string name="cd_close_drawer">Închide meniul</string>
+    <string name="action_new_conversation">Conversație nouă</string>
+    <string name="history_title">Istoric conversații</string>
+    <string name="history_search_hint">Caută în conversații…</string>
+    <string name="history_empty">Nu există conversații salvate încă.</string>
+    <string name="history_no_results">Nicio conversație nu corespunde căutării.</string>
+    <string name="history_group_today">Astăzi</string>
+    <string name="history_group_yesterday">Ieri</string>
+    <string name="history_group_last_week">Ultimele 7 zile</string>
+    <string name="history_group_older">Mai vechi</string>
+    <string name="conversation_untitled">Conversație nouă</string>
+
+    <!-- Acțiuni conversație -->
+    <string name="cd_conversation_options">Opțiuni conversație</string>
+    <string name="action_rename">Redenumește</string>
+    <string name="action_delete">Șterge</string>
+    <string name="action_cancel">Anulează</string>
+    <string name="action_save">Salvează</string>
+    <string name="action_confirm">Confirmă</string>
+    <string name="dialog_rename_title">Redenumește conversația</string>
+    <string name="dialog_rename_hint">Titlu conversație</string>
+    <string name="dialog_delete_title">Ștergi conversația?</string>
+    <string name="dialog_delete_message">Conversația „%1$s” și toate mesajele asociate vor fi șterse definitiv din memoria locală.</string>
+
+    <!-- Composer & Documente -->
+    <string name="composer_hint">Întreabă QELION...</string>
+    <string name="cd_attach_document">Atașează un document (PDF, TXT, DOCX, Markdown)</string>
+    <string name="cd_send_message">Trimite mesajul</string>
+    <string name="cd_stop_generation">Oprește generarea</string>
+    <string name="cd_remove_attachment">Elimină documentul atașat</string>
+    <string name="document_processing">Se procesează documentul…</string>
+    <string name="document_chars_count">%1$d caractere extrase</string>
+    <string name="document_truncated_badge">Rezumat parțial</string>
+    <string name="document_attached_label">Document atașat</string>
+
+    <!-- Mesaje & Acțiuni -->
+    <string name="role_user">Tu</string>
+    <string name="role_assistant">QELION</string>
+    <string name="cd_copy_response">Copiază răspunsul</string>
+    <string name="cd_copy_code">Copiază codul</string>
+    <string name="cd_retry_response">Reîncearcă generarea</string>
+    <string name="action_retry">Reîncearcă</string>
+    <string name="action_copy">Copiază</string>
+    <string name="copied_to_clipboard">Copiat în clipboard</string>
+    <string name="generating_thinking">QELION analizează și formulează răspunsul…</string>
+    <string name="code_block_default_label">cod</string>
+
+    <!-- Stare goală & Sugestii -->
+    <string name="empty_greeting">Salut! Sunt QELION</string>
+    <string name="suggestion_1_title">Explică un concept</string>
+    <string name="suggestion_1_display">Explică-mi clar cum funcționează criptografia cu cheie publică, cu un exemplu practic</string>
+    <string name="suggestion_1_prompt">Explică-mi clar cum funcționează criptografia cu cheie publică, cu un exemplu practic.</string>
+    <string name="suggestion_2_title">Analizează un document</string>
+    <string name="suggestion_2_display">Rezumă sau prezintă punctele cheie ale unui document PDF, DOCX sau Markdown</string>
+    <string name="suggestion_3_title">Scrie și redactează</string>
+    <string name="suggestion_3_display">Scrie o compunere, un e-mail sau un plan de lucru pentru o perioadă de timp</string>
+    <string name="suggestion_3_prompt">Scrie o compunere, un e-mail sau un plan de lucru pentru o perioadă de timp.</string>
+    <string name="suggestion_4_title">Scrie cod</string>
+    <string name="suggestion_4_display">Programează, rescrie coduri, construiește site-uri și aplicații sau organizează un repository</string>
+    <string name="suggestion_4_prompt">Programează, rescrie coduri, construiește site-uri și aplicații sau organizează un repository.</string>
+
+    <!-- Setări & Pornire -->
+    <string name="action_settings">Setări</string>
+    <string name="settings_title">Setări QELION</string>
+    <string name="settings_startup_section">La deschiderea aplicației</string>
+    <string name="settings_startup_new_chat">Conversație nouă</string>
+    <string name="settings_startup_new_chat_desc">Deschide o pagină de conversație nouă la fiecare pornire (prestabilit)</string>
+    <string name="settings_startup_last_chat">Unde ai rămas</string>
+    <string name="settings_startup_last_chat_desc">Continuă automat ultima conversație deschisă</string>
+    <string name="startup_dialog_title">Cum vrei să pornească QELION?</string>
+    <string name="startup_dialog_message">Alege ce dorești să ți se afișeze la fiecare deschidere nouă a aplicației. Poți modifica oricând această alegere în Setări.</string>
+    <string name="startup_dialog_confirm">Continuă</string>
+    <string name="settings_explore_profiles">Explorează-i profilurile!</string>
+    <string name="developer_profiles_title">Profilurile lui Vlad Vațel</string>
+    <string name="developer_profile_website">Site web: vladvatel.wordpress.com</string>
+    <string name="developer_profile_whatsapp">Canal de WhatsApp: x.gd/vlad00</string>
+    <string name="developer_profile_tiktok">Profil TikTok: tiktok.com/@vlad.vatel</string>
+    <string name="developer_profile_x">Profil X (Twitter): x.com/vlad_vatel</string>
+
+    <!-- Memorie & Informații -->
+    <string name="action_about_memory">Memorie și informații</string>
+    <string name="about_title">QELION v1.0</string>
+    <string name="about_developer_label">Dezvoltator</string>
+    <string name="about_developer_value">Vlad Vațel</string>
+    <string name="about_model_label">Motor IA</string>
+    <string name="about_model_value">Gemini prin Firebase AI Logic</string>
+    <string name="about_storage_label">Stocare locală</string>
+    <string name="about_storage_value">Room SQLite (istoric și context pe dispozitiv)</string>
+    <string name="about_formats_label">Formate documente</string>
+    <string name="about_formats_value">PDF, TXT, DOCX, Markdown (.md)</string>
+    <string name="about_memory_label">Context și memorie</string>
+    <string name="about_memory_value">%1$d conversații • %2$d fapte în memoria pe termen lung</string>
+    <string name="memory_facts_section_title">Memorie pe termen lung</string>
+    <string name="memory_facts_empty">Nu ai adăugat încă preferințe sau fapte persistente. Acestea sunt incluse automat în toate conversațiile.</string>
+    <string name="memory_fact_key_hint">Etichetă (ex. Rol, Preferință)</string>
+    <string name="memory_fact_value_hint">Detaliu de reținut (ex. Răspunde concis, cu exemple Kotlin)</string>
+    <string name="memory_fact_add">Adaugă în memorie</string>
+    <string name="memory_summary_section_title">Rezumat conversație activă</string>
+    <string name="memory_summary_empty">Conversațiile lungi sunt rezumate automat pentru a păstra contextul.</string>
+    <string name="memory_summary_refresh">Actualizează rezumatul</string>
+    <string name="memory_summary_clear">Șterge rezumatul</string>
+    <string name="cd_delete_memory_fact">Șterge faptul din memorie</string>
+    <string name="cd_scroll_to_bottom">Derulează la ultimul mesaj</string>
+    <string name="action_close">Închide</string>
+
+    <!-- Erori -->
+    <string name="error_generic">A apărut o eroare la comunicarea cu QELION. Te rugăm să încerci din nou.</string>
+    <string name="error_timeout">Cererea a durat prea mult și a expirat. Verifică conexiunea și reîncearcă.</string>
+    <string name="error_network">Nu există conexiune la internet sau serviciul IA nu poate fi contactat.</string>
+    <string name="error_app_check">Verificarea de securitate Firebase App Check a eșuat. Verifică configurarea aplicației.</string>
+    <string name="error_quota_exceeded">Limita gratuită de utilizare pentru serviciul IA a fost atinsă temporar. Așteaptă câteva momente și apasă Reîncearcă.</string>
+    <string name="error_server_busy">Serviciul IA este momentan suprasolicitat. Te rugăm să reîncerci în câteva secunde.</string>
+    <string name="error_empty_response">Modelul IA a returnat un răspuns gol. Încearcă să reformulezi cererea.</string>
+    <string name="error_doc_unsupported">Formatul fișierului „%1$s” nu este acceptat. Formate suportate: PDF, TXT, DOCX, Markdown.</string>
+    <string name="error_doc_empty">Nu s-a putut extrage text lizibil din „%1$s”. Documentul poate fi gol sau scanat ca imagine.</string>
+    <string name="error_doc_read">Nu s-a putut citi fișierul „%1$s”: %2$s</string>
+    <string name="error_doc_too_large">Fișierul „%1$s” depășește limita maximă acceptată de 20 MB.</string>
+
+    <!-- Autentificare Google & Sincronizare Cloud -->
+    <string name="auth_skip_guest">Continuă fără cont</string>
+    <string name="auth_continue_google">Continuă cu Google</string>
+    <string name="auth_connect_google">Conectează-te cu Google</string>
+    <string name="auth_signing_in">Se conectează cu Google…</string>
+    <string name="auth_headline">Sincronizează-ți conversațiile și memoria lui QELION pe toate dispozitivele</string>
+    <string name="auth_subheadline">Conectează-te acum cu Google direct din aplicație.</string>
+    <string name="auth_feature_sync">Sincronizare a conversațiilor în timp real</string>
+    <string name="auth_feature_memory">Memorie și documente salvate și sincronizate</string>
+    <string name="auth_feature_native">Conectare securizată direct din aplicație</string>
+    <string name="auth_account_section">Cont și sincronizare</string>
+    <string name="auth_signed_in_badge">Sincronizat în cloud</string>
+    <string name="auth_syncing_badge">Se sincronizează…</string>
+    <string name="auth_local_mode_badge">Mod local (fără cont)</string>
+    <string name="auth_local_mode_desc">Conectează-te cu Google pentru a salva și sincroniza conversațiile în cloud</string>
+    <string name="auth_sign_out">Deconectare</string>
+    <string name="auth_delete_cloud_data">Șterge datele din cloud</string>
+    <string name="auth_delete_cloud_confirm_title">Ștergi datele salvate în cloud?</string>
+    <string name="auth_delete_cloud_confirm_message">Toate conversațiile, mesajele și faptele din memoria pe termen lung salvate în contul tău Google vor fi șterse definitiv.</string>
+    <string name="auth_error_missing_config">Configurarea Google Sign-In lipsește din aplicație.</string>
+    <string name="auth_error_generic">Nu s-a putut finaliza conectarea cu Google. Încearcă din nou.</string>
+    <string name="sync_error_generic">Sincronizarea cu cloud-ul a întâmpinat o eroare.</string>
+
+    <!-- Notificări -->
+    <string name="notification_channel_name">Răspunsuri QELION</string>
+    <string name="notification_channel_description">Notificări atunci când QELION finalizează un răspuns</string>
+    <string name="notification_reply_title">QELION a răspuns</string>
+    <string name="notification_reply_body">Deschide QELION pentru a vedea această notificare</string>
+    <string name="notification_prompt_question">Vrei să fii notificat când QELION îți răspunde?</string>
+    <string name="action_yes">Da</string>
+    <string name="action_no">Nu</string>
+</resources>
