@@ -58,6 +58,7 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.domain.model.ChatMessage
 import com.example.domain.model.MessageRole
+import com.example.domain.model.WebGroundingInfo
 import com.example.ui.theme.QelionBlue
 import com.example.ui.theme.QelionBlueBright
 import com.example.ui.theme.QelionBlueContainer
@@ -77,6 +78,7 @@ fun MessageItem(
     message: ChatMessage,
     isLastAssistantMessage: Boolean,
     onRetry: () -> Unit,
+    groundingInfo: WebGroundingInfo? = null,
     modifier: Modifier = Modifier
 ) {
     if (message.role == MessageRole.USER) {
@@ -86,6 +88,7 @@ fun MessageItem(
             message = message,
             showRetry = message.isError || isLastAssistantMessage,
             onRetry = onRetry,
+            groundingInfo = groundingInfo,
             modifier = modifier
         )
     }
@@ -164,6 +167,7 @@ private fun AssistantMessageItem(
     message: ChatMessage,
     showRetry: Boolean,
     onRetry: () -> Unit,
+    groundingInfo: WebGroundingInfo? = null,
     modifier: Modifier = Modifier
 ) {
     val clipboardManager = LocalClipboardManager.current
@@ -249,6 +253,13 @@ private fun AssistantMessageItem(
                     .padding(start = 2.dp)
             )
 
+            if (groundingInfo != null && groundingInfo.hasVisibleContent) {
+                WebGroundingSection(
+                    grounding = groundingInfo,
+                    modifier = Modifier.padding(start = 2.dp)
+                )
+            }
+
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp)
@@ -294,6 +305,7 @@ private fun AssistantMessageItem(
 fun StreamingAssistantItem(
     streamingText: String,
     thinkingStages: List<String> = emptyList(),
+    groundingInfo: WebGroundingInfo? = null,
     modifier: Modifier = Modifier
 ) {
     val infiniteTransition = rememberInfiniteTransition(label = "qelion_pulse")
@@ -398,6 +410,12 @@ fun StreamingAssistantItem(
                     .fillMaxWidth()
                     .padding(start = 2.dp)
             )
+            if (groundingInfo != null && groundingInfo.hasVisibleContent) {
+                WebGroundingSection(
+                    grounding = groundingInfo,
+                    modifier = Modifier.padding(start = 2.dp)
+                )
+            }
         }
     }
 }

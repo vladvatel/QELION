@@ -52,3 +52,29 @@ data class MemoryFact(
     val sourceConversationId: String?,
     val updatedAt: Long
 )
+
+/**
+ * In-memory, session-only representation of a single web source returned by
+ * Gemini Grounding with Google Search (`groundingChunks[].web`).
+ * Never persisted to Room or Firestore.
+ */
+data class WebGroundingSource(
+    val title: String,
+    val uri: String
+)
+
+/**
+ * In-memory, session-only Google Search grounding metadata attached to an assistant reply.
+ * Never persisted to Room or Firestore; links are opened directly without click tracking.
+ */
+data class WebGroundingInfo(
+    val sources: List<WebGroundingSource> = emptyList(),
+    val searchEntryPointHtml: String? = null,
+    val webSearchQueries: List<String> = emptyList()
+) {
+    val hasVisibleContent: Boolean
+        get() = sources.isNotEmpty() || !searchEntryPointHtml.isNullOrBlank()
+
+    val hasUsedWebSearch: Boolean
+        get() = hasVisibleContent || webSearchQueries.isNotEmpty()
+}

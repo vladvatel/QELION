@@ -13,6 +13,7 @@ import com.example.data.ai.AiProvider
 import com.example.data.ai.AiProviderException
 import com.example.data.ai.AiStreamEvent
 import com.example.data.ai.FirebaseGeminiAiProvider
+import com.example.data.ai.GroundingMetadataMerger
 import com.example.data.ai.ThinkingStagePlanner
 import com.example.data.document.AndroidDocumentExtractor
 import com.example.data.document.DocumentExtractionResult
@@ -27,9 +28,12 @@ import com.example.data.memory.DefaultContextManager
 import com.example.data.repository.CloudSyncCapable
 import com.example.data.repository.ConversationRepository
 import com.example.data.repository.FirestoreConversationRepository
+import com.example.data.repository.FirestoreReadFallback
+import com.example.data.repository.OperationType
 import com.example.data.repository.RoomConversationRepository
 import com.example.domain.model.ChatMessage
 import com.example.domain.model.MessageRole
+import com.example.domain.model.WebGroundingInfo
 import com.example.ui.components.CloudSyncStatus
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.firestore.FirebaseFirestoreException
@@ -66,7 +70,19 @@ class ChatViewModel(
     },
     private val errorLogger: (String) -> Unit = { message ->
         runCatching { Log.e(TAG, message) }
-    }
+    },
+    private val cloudInitializer: (suspend () -> Result<Unit>)? =
+        if (repository is CloudSyncCapable && currentFirebaseUser != null && localDatabase != null) {
+            {
+                repository.initializeAndMigrateFromLocal(
+                    user = currentFirebaseUser,
+                    appPreferences = appPreferences,
+                    localDatabase = localDatabase
+                )
+            }
+        } else {
+            null
+        }
 ) : ViewModel() {
 
     companion object {
@@ -94,18 +110,29 @@ class ChatViewModel(
     private var initializedDefaultConversation = false
 
     init {
-        val cloudInitJob: Job? = if (syncCapable != null && currentFirebaseUser != null && localDatabase != null) {
+        if (syncCapable != null) {
             viewModelScope.launch {
                 syncCapable.syncStatus.collect { status ->
                     _uiState.update { it.copy(syncStatus = status) }
                 }
             }
             viewModelScope.launch {
-                val result = syncCapable.initializeAndMigrateFromLocal(
-                    user = currentFirebaseUser,
-                    appPreferences = appPreferences,
-                    localDatabase = localDatabase
-                )
+                syncCapable.asyncWriteErrors.collect { writeError ->
+                    if (!isSigningOut) {
+                        reportStorageFailure(
+                            mapAsyncWriteErrorResId(writeError.operationType),
+                            writeError.throwable
+                        )
+                    }
+                }
+            }
+        }
+
+        // Run cloud profile initialization & Room migration in the background so local cached
+        // conversations and memory facts appear immediately even when offline.
+        if (cloudInitializer != null) {
+            viewModelScope.launch {
+                val result = cloudInitializer.invoke()
                 if (result.isSuccess) {
                     _uiState.update {
                         it.copy(
@@ -114,21 +141,24 @@ class ChatViewModel(
                             syncError = null
                         )
                     }
-                } else {
-                    result.exceptionOrNull()?.let { err ->
+                } else if (!isSigningOut) {
+                    val err = result.exceptionOrNull()
+                    if (err != null) {
                         errorLogger("Cloud initialization/migration failed (${LogRedactor.summarizeThrowable(err)})")
                     }
+                    val messageRes = if (err != null && FirestoreReadFallback.isOfflineOrTimeoutError(err)) {
+                        R.string.sync_error_offline_migration
+                    } else {
+                        R.string.sync_error_generic
+                    }
                     _uiState.update {
-                        it.copy(syncError = stringResolver(R.string.sync_error_generic))
+                        it.copy(syncError = stringResolver(messageRes))
                     }
                 }
             }
-        } else {
-            null
         }
 
         viewModelScope.launch {
-            cloudInitJob?.join()
             repository.observeConversations()
                 .catch { error -> handleRepositoryFlowError(error) }
                 .collect { conversations ->
@@ -187,7 +217,6 @@ class ChatViewModel(
         }
 
         viewModelScope.launch {
-            cloudInitJob?.join()
             repository.observeMemoryFacts()
                 .catch { error -> handleRepositoryFlowError(error) }
                 .collect { facts ->
@@ -199,6 +228,14 @@ class ChatViewModel(
                     }
                 }
         }
+    }
+
+    private fun mapAsyncWriteErrorResId(operationType: OperationType): Int = when (operationType) {
+        OperationType.CREATE -> R.string.error_storage_create_conversation
+        OperationType.DELETE -> R.string.sync_error_async_write_failed
+        OperationType.UPDATE -> R.string.sync_error_async_write_failed
+        OperationType.WRITE -> R.string.sync_error_async_write_failed
+        else -> R.string.sync_error_generic
     }
 
     private fun handleRepositoryFlowError(error: Throwable) {
@@ -251,6 +288,8 @@ class ChatViewModel(
                 isSending = false,
                 isGenerating = false,
                 streamingText = "",
+                streamingGrounding = null,
+                sessionGroundingByMessageId = emptyMap(),
                 thinkingStages = emptyList(),
                 isSummarizingMemory = false
             )
@@ -267,35 +306,49 @@ class ChatViewModel(
         summarizationJob?.cancel()
         viewModelScope.launch {
             _uiState.update { it.copy(isDeletingCloudData = true, syncError = null) }
-            val result = cloud.deleteAllCloudData()
-            if (result.isSuccess) {
-                activeConversationIdFlow.value = null
-                _uiState.update {
-                    it.copy(
-                        isDeletingCloudData = false,
-                        activeConversationId = null,
-                        activeConversationTitle = null,
-                        activeConversationSummary = null,
-                        messages = emptyList(),
-                        conversations = emptyList(),
-                        memoryFacts = emptyList(),
-                        memoryFactsCount = 0,
-                        streamingText = "",
-                        isSending = false,
-                        isGenerating = false
-                    )
+            try {
+                val result = cloud.deleteAllCloudData()
+                if (result.isSuccess) {
+                    activeConversationIdFlow.value = null
+                    _uiState.update {
+                        it.copy(
+                            isDeletingCloudData = false,
+                            activeConversationId = null,
+                            activeConversationTitle = null,
+                            activeConversationSummary = null,
+                            messages = emptyList(),
+                            conversations = emptyList(),
+                            memoryFacts = emptyList(),
+                            memoryFactsCount = 0,
+                            streamingText = "",
+                            streamingGrounding = null,
+                            sessionGroundingByMessageId = emptyMap(),
+                            isSending = false,
+                            isGenerating = false
+                        )
+                    }
+                    onComplete()
+                } else {
+                    val err = result.exceptionOrNull()
+                    if (err != null) {
+                        errorLogger("Delete all cloud data failed (${LogRedactor.summarizeThrowable(err)})")
+                    }
+                    val errorRes = if (err != null && FirestoreReadFallback.isOfflineOrTimeoutError(err)) {
+                        R.string.error_cloud_delete_offline
+                    } else {
+                        R.string.sync_error_generic
+                    }
+                    _uiState.update {
+                        it.copy(
+                            isDeletingCloudData = false,
+                            syncStatus = CloudSyncStatus.ERROR,
+                            syncError = stringResolver(errorRes)
+                        )
+                    }
                 }
-                onComplete()
-            } else {
-                result.exceptionOrNull()?.let { err ->
-                    errorLogger("Delete all cloud data failed (${LogRedactor.summarizeThrowable(err)})")
-                }
-                _uiState.update {
-                    it.copy(
-                        isDeletingCloudData = false,
-                        syncStatus = CloudSyncStatus.ERROR,
-                        syncError = stringResolver(R.string.sync_error_generic)
-                    )
+            } finally {
+                _uiState.update { state ->
+                    if (state.isDeletingCloudData) state.copy(isDeletingCloudData = false) else state
                 }
             }
         }
@@ -369,6 +422,7 @@ class ChatViewModel(
                 messages = emptyList(),
                 generationError = null,
                 streamingText = "",
+                streamingGrounding = null,
                 thinkingStages = emptyList(),
                 isSending = false,
                 isGenerating = false
@@ -388,6 +442,7 @@ class ChatViewModel(
                 activeConversationSummary = selected?.summaryMemory,
                 generationError = null,
                 streamingText = "",
+                streamingGrounding = null,
                 thinkingStages = emptyList(),
                 isSending = false,
                 isGenerating = false
@@ -407,6 +462,11 @@ class ChatViewModel(
     fun deleteConversation(conversationId: String) {
         viewModelScope.launch {
             val wasActive = activeConversationIdFlow.value == conversationId
+            val activeMessageIds = if (wasActive) {
+                _uiState.value.messages.mapTo(HashSet()) { it.id }
+            } else {
+                emptySet()
+            }
             if (wasActive) {
                 cancelActiveGeneration()
             }
@@ -425,6 +485,8 @@ class ChatViewModel(
                         messages = emptyList(),
                         generationError = null,
                         streamingText = "",
+                        streamingGrounding = null,
+                        sessionGroundingByMessageId = it.sessionGroundingByMessageId - activeMessageIds,
                         thinkingStages = emptyList(),
                         isSending = false,
                         isGenerating = false
@@ -683,6 +745,7 @@ class ChatViewModel(
                         isSending = false,
                         isGenerating = true,
                         streamingText = "",
+                        streamingGrounding = null,
                         thinkingStages = plannedStages,
                         showNotificationPromptBar = it.showNotificationPromptBar || shouldPromptNotifications
                     )
@@ -757,8 +820,10 @@ class ChatViewModel(
                     return@launch
                 }
 
+                val removedMessageIds = mutableListOf<String>()
                 for (i in (lastUserIndex + 1) until cleanMessages.size) {
-                    val delRes = repository.deleteMessage(conversationId, cleanMessages[i].id)
+                    val removedId = cleanMessages[i].id
+                    val delRes = repository.deleteMessage(conversationId, removedId)
                     if (delRes.isFailure) {
                         reportStorageFailure(
                             R.string.error_storage_delete_message,
@@ -766,6 +831,7 @@ class ChatViewModel(
                         )
                         return@launch
                     }
+                    removedMessageIds.add(removedId)
                 }
 
                 val targetUserMsg = cleanMessages[lastUserIndex]
@@ -826,6 +892,8 @@ class ChatViewModel(
                         isSending = false,
                         isGenerating = true,
                         streamingText = "",
+                        streamingGrounding = null,
+                        sessionGroundingByMessageId = it.sessionGroundingByMessageId - removedMessageIds.toSet(),
                         thinkingStages = plannedStages
                     )
                 }
@@ -845,13 +913,22 @@ class ChatViewModel(
 
     fun stopGeneration() {
         val partialText = _uiState.value.streamingText
+        val partialGrounding = _uiState.value.streamingGrounding
         val conversationId = activeConversationIdFlow.value
         cancelActiveGeneration()
         if (partialText.isNotBlank() && conversationId != null) {
+            val messageId = UUID.randomUUID().toString()
+            if (partialGrounding?.hasVisibleContent == true) {
+                _uiState.update { state ->
+                    state.copy(
+                        sessionGroundingByMessageId = state.sessionGroundingByMessageId + (messageId to partialGrounding)
+                    )
+                }
+            }
             viewModelScope.launch {
                 val res = repository.saveMessage(
                     ChatMessage(
-                        id = UUID.randomUUID().toString(),
+                        id = messageId,
                         conversationId = conversationId,
                         role = MessageRole.ASSISTANT,
                         content = partialText,
@@ -868,6 +945,7 @@ class ChatViewModel(
                 isSending = false,
                 isGenerating = false,
                 streamingText = "",
+                streamingGrounding = null,
                 thinkingStages = emptyList()
             )
         }
@@ -888,17 +966,25 @@ class ChatViewModel(
     ) {
         try {
             var completedText: String? = null
+            var latestGrounding: WebGroundingInfo? = null
+            val explicitWebSearch = ThinkingStagePlanner.requiresExplicitWebSearch(prompt)
+
             aiProvider.streamReply(
                 referenceContext = referenceContext,
                 history = history,
                 userPrompt = prompt,
-                includeDeveloperIntroQuestion = includeDeveloperIntroQuestion
+                includeDeveloperIntroQuestion = includeDeveloperIntroQuestion && !explicitWebSearch
             ).collect { event ->
                 when (event) {
                     is AiStreamEvent.Delta -> {
+                        latestGrounding = GroundingMetadataMerger.merge(latestGrounding, event.grounding)
+                        val currentGrounding = latestGrounding
                         _uiState.update { state ->
                             if (state.activeConversationId == conversationId) {
-                                state.copy(streamingText = event.accumulatedText)
+                                state.copy(
+                                    streamingText = event.accumulatedText,
+                                    streamingGrounding = currentGrounding
+                                )
                             } else {
                                 state
                             }
@@ -906,13 +992,20 @@ class ChatViewModel(
                     }
                     is AiStreamEvent.Completed -> {
                         completedText = event.fullText
+                        latestGrounding = GroundingMetadataMerger.merge(latestGrounding, event.grounding)
                     }
                 }
             }
 
             val rawFinal = (completedText ?: _uiState.value.streamingText).trim()
+            val finalGrounding = latestGrounding
+            val usedWebSearch = explicitWebSearch || (finalGrounding?.hasUsedWebSearch == true)
+            // Never append extra text (including DEVELOPER_INTRO_QUESTION) to web-search responses.
+            val shouldAppendDevIntro = includeDeveloperIntroQuestion && !usedWebSearch
+
+            var savedGroundingEntry: Pair<String, WebGroundingInfo>? = null
             if (rawFinal.isNotBlank()) {
-                val finalText = if (includeDeveloperIntroQuestion) {
+                val finalText = if (shouldAppendDevIntro) {
                     if (rawFinal.contains(DefaultContextManager.DEVELOPER_INTRO_QUESTION, ignoreCase = true)) {
                         rawFinal
                     } else {
@@ -922,9 +1015,11 @@ class ChatViewModel(
                     rawFinal
                 }
 
+                val assistantMessageId = UUID.randomUUID().toString()
+                // Save ONLY assistant text; never persist web sources or Google suggestions in Room/Firestore.
                 val saveReplyResult = repository.saveMessage(
                     ChatMessage(
-                        id = UUID.randomUUID().toString(),
+                        id = assistantMessageId,
                         conversationId = conversationId,
                         role = MessageRole.ASSISTANT,
                         content = finalText,
@@ -934,7 +1029,10 @@ class ChatViewModel(
                 if (saveReplyResult.isFailure) {
                     reportStorageFailure(R.string.error_storage_save_reply, saveReplyResult.exceptionOrNull())
                 } else {
-                    if (includeDeveloperIntroQuestion) {
+                    if (finalGrounding?.hasVisibleContent == true) {
+                        savedGroundingEntry = assistantMessageId to finalGrounding
+                    }
+                    if (shouldAppendDevIntro) {
                         appPreferences.markDeveloperIntroPromptShown()
                         syncCapable?.syncPreferencesToCloud(
                             startupDestination = appPreferences.getStartupDestination(),
@@ -945,11 +1043,17 @@ class ChatViewModel(
                     scheduleAutoSummarization(conversationId)
                 }
             }
-            _uiState.update {
-                it.copy(
+            _uiState.update { state ->
+                state.copy(
                     isSending = false,
                     isGenerating = false,
                     streamingText = "",
+                    streamingGrounding = null,
+                    sessionGroundingByMessageId = if (savedGroundingEntry != null) {
+                        state.sessionGroundingByMessageId + savedGroundingEntry
+                    } else {
+                        state.sessionGroundingByMessageId
+                    },
                     thinkingStages = emptyList(),
                     generationError = null
                 )
@@ -1049,6 +1153,7 @@ class ChatViewModel(
                 isSending = false,
                 isGenerating = false,
                 streamingText = "",
+                streamingGrounding = null,
                 thinkingStages = emptyList(),
                 generationError = errorMessage
             )

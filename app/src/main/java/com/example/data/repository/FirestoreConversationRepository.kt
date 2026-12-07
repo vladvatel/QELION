@@ -12,25 +12,35 @@ import com.example.domain.model.DocumentFormat
 import com.example.domain.model.MemoryFact
 import com.example.domain.model.MessageRole
 import com.example.ui.components.CloudSyncStatus
+import com.google.android.gms.tasks.Task
 import com.google.firebase.Firebase
 import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.DocumentId
+import com.google.firebase.firestore.DocumentReference
 import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.IgnoreExtraProperties
 import com.google.firebase.firestore.Query
+import com.google.firebase.firestore.QuerySnapshot
 import com.google.firebase.firestore.ServerTimestamp
+import com.google.firebase.firestore.Source
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.emitAll
@@ -38,6 +48,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import java.util.UUID
 
 @Keep
@@ -127,8 +138,54 @@ data class CloudMemoryFactDto(
     )
 }
 
+data class FirestoreAsyncWriteError(
+    val operationType: OperationType,
+    val throwable: Throwable
+)
+
+/**
+ * Pure helper executing a primary Firestore read with a bounded timeout and falling back
+ * to the local cache on timeout or transient offline errors (`UNAVAILABLE` / `DEADLINE_EXCEEDED`).
+ * Non-transient failures (e.g. `PERMISSION_DENIED`) and coroutine cancellation are always rethrown.
+ */
+object FirestoreReadFallback {
+    suspend fun <T> executeWithCacheFallback(
+        timeoutMs: Long,
+        fetchPrimary: suspend () -> T,
+        fetchCache: suspend () -> T,
+        isFallbackEligible: (Throwable) -> Boolean
+    ): T {
+        return try {
+            withTimeout(timeoutMs) {
+                fetchPrimary()
+            }
+        } catch (e: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            fetchCache()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (isFallbackEligible(e)) {
+                fetchCache()
+            } else {
+                throw e
+            }
+        }
+    }
+
+    fun isOfflineOrTimeoutError(error: Throwable): Boolean {
+        if (error is TimeoutCancellationException) return true
+        val firestoreError = generateSequence(error) { it.cause }
+            .filterIsInstance<FirebaseFirestoreException>()
+            .firstOrNull()
+        return firestoreError?.code == FirebaseFirestoreException.Code.UNAVAILABLE ||
+            firestoreError?.code == FirebaseFirestoreException.Code.DEADLINE_EXCEEDED
+    }
+}
+
 interface CloudSyncCapable {
     val syncStatus: StateFlow<CloudSyncStatus>
+    val asyncWriteErrors: SharedFlow<FirestoreAsyncWriteError>
     suspend fun initializeAndMigrateFromLocal(
         user: FirebaseUser,
         appPreferences: AppPreferences,
@@ -186,8 +243,17 @@ class FirestoreConversationRepository(
         userId = userId
     )
 
+    companion object {
+        private const val READ_SERVER_TIMEOUT_MS = 4_000L
+        private const val MIGRATION_SERVER_TIMEOUT_MS = 20_000L
+        private const val DELETE_CLOUD_SERVER_TIMEOUT_MS = 25_000L
+    }
+
     private val _syncStatus = MutableStateFlow(CloudSyncStatus.SYNCING)
     override val syncStatus: StateFlow<CloudSyncStatus> = _syncStatus.asStateFlow()
+
+    private val _asyncWriteErrors = MutableSharedFlow<FirestoreAsyncWriteError>(extraBufferCapacity = 16)
+    override val asyncWriteErrors: SharedFlow<FirestoreAsyncWriteError> = _asyncWriteErrors.asSharedFlow()
 
     private fun requireActiveUid(): String {
         val current = auth.currentUser?.uid
@@ -195,6 +261,49 @@ class FirestoreConversationRepository(
         check(current == userId) { "Sesiunea Google s-a schimbat." }
         return current
     }
+
+    /**
+     * Attaches asynchronous success/failure listeners to a regular Firestore write task
+     * without calling `.await()`, so offline writes complete immediately against the local
+     * Firestore cache and never block the UI or message composer.
+     */
+    private fun enqueueWriteTask(
+        uid: String,
+        task: Task<*>,
+        operationType: OperationType,
+        path: String
+    ) {
+        task.addOnSuccessListener {
+            if (auth.currentUser?.uid == uid) {
+                _syncStatus.value = CloudSyncStatus.SYNCED
+            }
+        }
+        task.addOnFailureListener { error ->
+            if (auth.currentUser?.uid == uid) {
+                handleFirestoreError(error, operationType, path)
+                _syncStatus.value = CloudSyncStatus.ERROR
+                _asyncWriteErrors.tryEmit(FirestoreAsyncWriteError(operationType, error))
+            }
+        }
+    }
+
+    private suspend fun DocumentReference.getWithCacheFallback(
+        timeoutMs: Long = READ_SERVER_TIMEOUT_MS
+    ): DocumentSnapshot = FirestoreReadFallback.executeWithCacheFallback(
+        timeoutMs = timeoutMs,
+        fetchPrimary = { get(Source.DEFAULT).await() },
+        fetchCache = { get(Source.CACHE).await() },
+        isFallbackEligible = FirestoreReadFallback::isOfflineOrTimeoutError
+    )
+
+    private suspend fun Query.getWithCacheFallback(
+        timeoutMs: Long = READ_SERVER_TIMEOUT_MS
+    ): QuerySnapshot = FirestoreReadFallback.executeWithCacheFallback(
+        timeoutMs = timeoutMs,
+        fetchPrimary = { get(Source.DEFAULT).await() },
+        fetchCache = { get(Source.CACHE).await() },
+        isFallbackEligible = FirestoreReadFallback::isOfflineOrTimeoutError
+    )
 
     private fun userDocRef(uid: String) = db.collection("users").document(uid)
     private fun conversationsCol(uid: String) = userDocRef(uid).collection("conversations")
@@ -299,8 +408,8 @@ class FirestoreConversationRepository(
                 "createdAt" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp()
             )
-            conversationsCol(uid).document(convId).set(payload).await()
-            _syncStatus.value = CloudSyncStatus.SYNCED
+            val writeTask = conversationsCol(uid).document(convId).set(payload)
+            enqueueWriteTask(uid, writeTask, OperationType.CREATE, path)
             Result.success(
                 Conversation(
                     id = convId,
@@ -322,7 +431,7 @@ class FirestoreConversationRepository(
         val path = "users/{uid}/conversations/{conversationId}"
         return try {
             val uid = requireActiveUid()
-            val snapshot = conversationsCol(uid).document(conversationId).get().await()
+            val snapshot = conversationsCol(uid).document(conversationId).getWithCacheFallback()
             val conversation = if (!snapshot.exists()) {
                 null
             } else {
@@ -347,14 +456,14 @@ class FirestoreConversationRepository(
         val path = "users/{uid}/conversations/{conversationId}"
         return try {
             val uid = requireActiveUid()
-            conversationsCol(uid).document(conversationId).update(
+            val writeTask = conversationsCol(uid).document(conversationId).update(
                 mapOf(
                     "title" to sanitized,
                     "clientUpdatedAt" to System.currentTimeMillis(),
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
-            ).await()
-            _syncStatus.value = CloudSyncStatus.SYNCED
+            )
+            enqueueWriteTask(uid, writeTask, OperationType.UPDATE, path)
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -369,15 +478,15 @@ class FirestoreConversationRepository(
         val path = "users/{uid}/conversations/{conversationId}"
         return try {
             val uid = requireActiveUid()
-            val msgsSnap = messagesCol(uid, conversationId).get().await()
+            val msgsSnap = messagesCol(uid, conversationId).getWithCacheFallback()
             val chunks = msgsSnap.documents.chunked(400)
             for (chunk in chunks) {
                 val batch = db.batch()
                 chunk.forEach { doc -> batch.delete(doc.reference) }
-                batch.commit().await()
+                enqueueWriteTask(uid, batch.commit(), OperationType.DELETE, path)
             }
-            conversationsCol(uid).document(conversationId).delete().await()
-            _syncStatus.value = CloudSyncStatus.SYNCED
+            val deleteTask = conversationsCol(uid).document(conversationId).delete()
+            enqueueWriteTask(uid, deleteTask, OperationType.DELETE, path)
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -409,9 +518,7 @@ class FirestoreConversationRepository(
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
             )
-            batch.commit().await()
-
-            _syncStatus.value = CloudSyncStatus.SYNCED
+            enqueueWriteTask(uid, batch.commit(), OperationType.WRITE, path)
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -426,8 +533,8 @@ class FirestoreConversationRepository(
         val path = "users/{uid}/conversations/{conversationId}/messages/{messageId}"
         return try {
             val uid = requireActiveUid()
-            messagesCol(uid, conversationId).document(messageId).delete().await()
-            _syncStatus.value = CloudSyncStatus.SYNCED
+            val deleteTask = messagesCol(uid, conversationId).document(messageId).delete()
+            enqueueWriteTask(uid, deleteTask, OperationType.DELETE, path)
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -444,8 +551,7 @@ class FirestoreConversationRepository(
             val uid = requireActiveUid()
             val list = messagesCol(uid, conversationId)
                 .orderBy("clientCreatedAt", Query.Direction.ASCENDING)
-                .get()
-                .await()
+                .getWithCacheFallback()
                 .toObjects(
                     CloudMessageDto::class.java,
                     DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
@@ -467,8 +573,7 @@ class FirestoreConversationRepository(
             val uid = requireActiveUid()
             val list = memoryFactsCol(uid)
                 .orderBy("clientUpdatedAt", Query.Direction.DESCENDING)
-                .get()
-                .await()
+                .getWithCacheFallback()
                 .toObjects(
                     CloudMemoryFactDto::class.java,
                     DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
@@ -502,12 +607,11 @@ class FirestoreConversationRepository(
             val existingQuery = memoryFactsCol(uid)
                 .whereEqualTo("factKey", cleanKey)
                 .limit(1)
-                .get()
-                .await()
+                .getWithCacheFallback()
 
             val existingDoc = existingQuery.documents.firstOrNull()
             val now = System.currentTimeMillis()
-            if (existingDoc != null) {
+            val writeTask = if (existingDoc != null) {
                 val updateMap = mutableMapOf<String, Any>(
                     "factKey" to cleanKey,
                     "factValue" to cleanValue,
@@ -517,7 +621,7 @@ class FirestoreConversationRepository(
                 if (validSource != null) {
                     updateMap["sourceConversationId"] = validSource
                 }
-                existingDoc.reference.update(updateMap).await()
+                existingDoc.reference.update(updateMap)
             } else {
                 val factId = UUID.randomUUID().toString()
                 val docRef = memoryFactsCol(uid).document(factId)
@@ -530,9 +634,9 @@ class FirestoreConversationRepository(
                     put("createdAt", FieldValue.serverTimestamp())
                     put("updatedAt", FieldValue.serverTimestamp())
                 }.filterValues { it != null } as Map<String, Any>
-                docRef.set(createMap).await()
+                docRef.set(createMap)
             }
-            _syncStatus.value = CloudSyncStatus.SYNCED
+            enqueueWriteTask(uid, writeTask, OperationType.WRITE, path)
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -547,8 +651,8 @@ class FirestoreConversationRepository(
         val path = "users/{uid}/memoryFacts/{factId}"
         return try {
             val uid = requireActiveUid()
-            memoryFactsCol(uid).document(factId).delete().await()
-            _syncStatus.value = CloudSyncStatus.SYNCED
+            val deleteTask = memoryFactsCol(uid).document(factId).delete()
+            enqueueWriteTask(uid, deleteTask, OperationType.DELETE, path)
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -568,8 +672,8 @@ class FirestoreConversationRepository(
                 "summaryMemory" to (cleanSummary ?: FieldValue.delete()),
                 "updatedAt" to FieldValue.serverTimestamp()
             )
-            conversationsCol(uid).document(conversationId).update(updateMap).await()
-            _syncStatus.value = CloudSyncStatus.SYNCED
+            val updateTask = conversationsCol(uid).document(conversationId).update(updateMap)
+            enqueueWriteTask(uid, updateTask, OperationType.UPDATE, path)
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -589,51 +693,59 @@ class FirestoreConversationRepository(
         _syncStatus.value = CloudSyncStatus.SYNCING
         return try {
             val uid = requireActiveUid()
-            val docRef = userDocRef(uid)
-            val profileSnap = docRef.get().await()
+            // Server confirmation is mandatory before clearing migrated local Room tables.
+            withTimeout(MIGRATION_SERVER_TIMEOUT_MS) {
+                val docRef = userDocRef(uid)
+                val profileSnap = docRef.get(Source.SERVER).await()
 
-            if (!profileSnap.exists()) {
-                val createProfile = buildMap<String, Any?> {
-                    put("userId", uid)
-                    put("displayName", user.displayName?.take(120))
-                    put("email", user.email?.take(254))
-                    put("photoUrl", user.photoUrl?.toString()?.take(1024))
-                    put("startupDestination", appPreferences.getStartupDestination().name)
-                    put("developerIntroShown", appPreferences.hasShownDeveloperIntroPrompt())
-                    put("createdAt", FieldValue.serverTimestamp())
-                    put("updatedAt", FieldValue.serverTimestamp())
-                }.filterValues { it != null } as Map<String, Any>
-                docRef.set(createProfile).await()
-            } else {
-                val remoteProfile = profileSnap.toObject(
-                    CloudUserProfileDto::class.java,
-                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-                )
-                if (remoteProfile != null) {
-                    val remoteDest = enumValues<StartupDestination>()
-                        .firstOrNull { it.name == remoteProfile.startupDestination }
-                    if (remoteDest != null) {
-                        appPreferences.setStartupDestination(remoteDest)
-                        appPreferences.markStartupChoiceCompleted()
+                if (!profileSnap.exists()) {
+                    val createProfile = buildMap<String, Any?> {
+                        put("userId", uid)
+                        put("displayName", user.displayName?.take(120))
+                        put("email", user.email?.take(254))
+                        put("photoUrl", user.photoUrl?.toString()?.take(1024))
+                        put("startupDestination", appPreferences.getStartupDestination().name)
+                        put("developerIntroShown", appPreferences.hasShownDeveloperIntroPrompt())
+                        put("createdAt", FieldValue.serverTimestamp())
+                        put("updatedAt", FieldValue.serverTimestamp())
+                    }.filterValues { it != null } as Map<String, Any>
+                    docRef.set(createProfile).await()
+                } else {
+                    val remoteProfile = profileSnap.toObject(
+                        CloudUserProfileDto::class.java,
+                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                    )
+                    if (remoteProfile != null) {
+                        val remoteDest = enumValues<StartupDestination>()
+                            .firstOrNull { it.name == remoteProfile.startupDestination }
+                        if (remoteDest != null) {
+                            appPreferences.setStartupDestination(remoteDest)
+                            appPreferences.markStartupChoiceCompleted()
+                        }
+                        if (remoteProfile.developerIntroShown) {
+                            appPreferences.markDeveloperIntroPromptShown()
+                        }
                     }
-                    if (remoteProfile.developerIntroShown) {
-                        appPreferences.markDeveloperIntroPromptShown()
-                    }
+                    val updateProfile = buildMap<String, Any?> {
+                        put("displayName", user.displayName?.take(120))
+                        put("email", user.email?.take(254))
+                        put("photoUrl", user.photoUrl?.toString()?.take(1024))
+                        put("updatedAt", FieldValue.serverTimestamp())
+                    }.filterValues { it != null } as Map<String, Any>
+                    docRef.update(updateProfile).await()
                 }
-                val updateProfile = buildMap<String, Any?> {
-                    put("displayName", user.displayName?.take(120))
-                    put("email", user.email?.take(254))
-                    put("photoUrl", user.photoUrl?.toString()?.take(1024))
-                    put("updatedAt", FieldValue.serverTimestamp())
-                }.filterValues { it != null } as Map<String, Any>
-                docRef.update(updateProfile).await()
-            }
 
-            // Migrate any local guest Room records; local tables are cleared ONLY if all writes succeed.
-            migrateLocalRoomRecords(uid, localDatabase)
+                // Migrate any local guest Room records; local tables are cleared ONLY after server ACK.
+                migrateLocalRoomRecords(uid, localDatabase)
+            }
 
             _syncStatus.value = CloudSyncStatus.SYNCED
             Result.success(Unit)
+        } catch (e: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            handleFirestoreError(e, OperationType.WRITE, path)
+            _syncStatus.value = CloudSyncStatus.ERROR
+            Result.failure(e)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -669,7 +781,7 @@ class FirestoreConversationRepository(
                     UUID.randomUUID().toString()
                 }
                 val convRef = conversationsCol(uid).document(targetConvId)
-                if (!convRef.get().await().exists()) {
+                if (!convRef.get(Source.SERVER).await().exists()) {
                     val convMap = buildMap<String, Any?> {
                         put("userId", uid)
                         put("title", conv.title.trim().ifEmpty { "Conversație nouă" }.take(200))
@@ -695,7 +807,7 @@ class FirestoreConversationRepository(
                             UUID.randomUUID().toString()
                         }
                         val msgRef = messagesCol(uid, targetConvId).document(targetMsgId)
-                        if (!msgRef.get().await().exists()) {
+                        if (!msgRef.get(Source.SERVER).await().exists()) {
                             val domainMsg = ChatMessage(
                                 id = targetMsgId,
                                 conversationId = targetConvId,
@@ -730,7 +842,7 @@ class FirestoreConversationRepository(
                     UUID.randomUUID().toString()
                 }
                 val factRef = memoryFactsCol(uid).document(targetFactId)
-                if (!factRef.get().await().exists()) {
+                if (!factRef.get(Source.SERVER).await().exists()) {
                     val validSource = fact.sourceConversationId?.trim()?.takeIf {
                         LocalMigrationCoordinator.isValidFirestoreId(it)
                     }
@@ -762,8 +874,20 @@ class FirestoreConversationRepository(
         return try {
             val uid = requireActiveUid()
             val docRef = userDocRef(uid)
-            val snap = docRef.get().await()
-            if (!snap.exists()) {
+            val snap = try {
+                docRef.getWithCacheFallback()
+            } catch (e: Exception) {
+                if (FirestoreReadFallback.isOfflineOrTimeoutError(e)) {
+                    null
+                } else {
+                    throw e
+                }
+            }
+            if (snap == null) {
+                // Offline without cached profile yet; skip queuing a potentially schema-mismatched create/update.
+                return Result.success(Unit)
+            }
+            val writeTask = if (!snap.exists()) {
                 val user = auth.currentUser
                 val createProfile = buildMap<String, Any?> {
                     put("userId", uid)
@@ -775,7 +899,7 @@ class FirestoreConversationRepository(
                     put("createdAt", FieldValue.serverTimestamp())
                     put("updatedAt", FieldValue.serverTimestamp())
                 }.filterValues { it != null } as Map<String, Any>
-                docRef.set(createProfile).await()
+                docRef.set(createProfile)
             } else {
                 docRef.update(
                     mapOf(
@@ -783,8 +907,9 @@ class FirestoreConversationRepository(
                         "developerIntroShown" to developerIntroShown,
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
-                ).await()
+                )
             }
+            enqueueWriteTask(uid, writeTask, OperationType.UPDATE, path)
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -798,26 +923,36 @@ class FirestoreConversationRepository(
         val path = "users/{uid}"
         return try {
             val uid = requireActiveUid()
-            val convDocs = conversationsCol(uid).get().await().documents
-            for (convDoc in convDocs) {
-                val msgDocs = convDoc.reference.collection("messages").get().await().documents
-                for (chunk in msgDocs.chunked(400)) {
+            // Server confirmation is mandatory before reporting cloud deletion success.
+            withTimeout(DELETE_CLOUD_SERVER_TIMEOUT_MS) {
+                val convDocs = conversationsCol(uid).get(Source.SERVER).await().documents
+                for (convDoc in convDocs) {
+                    val msgDocs = convDoc.reference.collection("messages")
+                        .get(Source.SERVER)
+                        .await()
+                        .documents
+                    for (chunk in msgDocs.chunked(400)) {
+                        val batch = db.batch()
+                        chunk.forEach { batch.delete(it.reference) }
+                        batch.commit().await()
+                    }
+                    convDoc.reference.delete().await()
+                }
+
+                val factDocs = memoryFactsCol(uid).get(Source.SERVER).await().documents
+                for (chunk in factDocs.chunked(400)) {
                     val batch = db.batch()
                     chunk.forEach { batch.delete(it.reference) }
                     batch.commit().await()
                 }
-                convDoc.reference.delete().await()
-            }
 
-            val factDocs = memoryFactsCol(uid).get().await().documents
-            for (chunk in factDocs.chunked(400)) {
-                val batch = db.batch()
-                chunk.forEach { batch.delete(it.reference) }
-                batch.commit().await()
+                userDocRef(uid).delete().await()
             }
-
-            userDocRef(uid).delete().await()
             Result.success(Unit)
+        } catch (e: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            handleFirestoreError(e, OperationType.DELETE, path)
+            Result.failure(e)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

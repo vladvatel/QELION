@@ -5,6 +5,7 @@ import com.example.domain.model.AttachedDocument
 import com.example.domain.model.ChatMessage
 import com.example.domain.model.Conversation
 import com.example.domain.model.MemoryFact
+import com.example.domain.model.WebGroundingInfo
 import com.example.ui.components.CloudSyncStatus
 
 data class ChatUiState(
@@ -28,6 +29,8 @@ data class ChatUiState(
     val isSending: Boolean = false,
     val isGenerating: Boolean = false,
     val streamingText: String = "",
+    val streamingGrounding: WebGroundingInfo? = null,
+    val sessionGroundingByMessageId: Map<String, WebGroundingInfo> = emptyMap(),
     val thinkingStages: List<String> = emptyList(),
     val generationError: String? = null,
     val showNotificationPromptBar: Boolean = false,

@@ -167,6 +167,14 @@
     <string name="auth_error_missing_config">Configurarea Google Sign-In lipsește din aplicație.</string>
     <string name="auth_error_generic">Nu s-a putut finaliza conectarea cu Google. Încearcă din nou.</string>
     <string name="sync_error_generic">Sincronizarea cu cloud-ul a întâmpinat o eroare.</string>
+    <string name="sync_error_offline_migration">Nu există conexiune la internet. Datele locale au fost păstrate și se vor sincroniza când revii online.</string>
+    <string name="sync_error_async_write_failed">O modificare locală nu a putut fi confirmată în cloud. Verifică conexiunea sau permisiunile contului.</string>
+    <string name="error_cloud_delete_offline">Ștergerea datelor din cloud necesită o conexiune activă la internet pentru confirmarea serverului.</string>
+
+    <!-- Surse căutare web -->
+    <string name="web_sources_title">Surse web</string>
+    <string name="cd_open_web_source">Deschide sursa web %1$s</string>
+    <string name="web_search_suggestions_cd">Sugestii de căutare Google</string>
 
     <!-- Notificări -->
     <string name="notification_channel_name">Răspunsuri QELION</string>

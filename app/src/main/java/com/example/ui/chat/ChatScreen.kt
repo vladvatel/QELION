@@ -655,14 +655,16 @@ private fun ChatWorkspace(
                             MessageItem(
                                 message = message,
                                 isLastAssistantMessage = index == lastAssistantIndex,
-                                onRetry = onRetryClick
+                                onRetry = onRetryClick,
+                                groundingInfo = uiState.sessionGroundingByMessageId[message.id]
                             )
                         }
                         if (uiState.isGenerating) {
                             item(key = "streaming_item") {
                                 StreamingAssistantItem(
                                     streamingText = uiState.streamingText,
-                                    thinkingStages = uiState.thinkingStages
+                                    thinkingStages = uiState.thinkingStages,
+                                    groundingInfo = uiState.streamingGrounding
                                 )
                             }
                         }

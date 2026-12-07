@@ -4,9 +4,13 @@ import android.app.Application
 import android.net.Uri
 import com.example.core.logging.LogRedactor
 import com.example.data.ai.AiProvider
+import com.example.data.ai.AiStreamChunk
 import com.example.data.ai.AiStreamEvent
+import com.example.data.ai.CascadeChunkCandidate
+import com.example.data.ai.CascadeFirstChunkTimeoutException
 import com.example.data.ai.CascadeStreamCandidate
 import com.example.data.ai.FirebaseGeminiAiProvider
+import com.example.data.ai.GroundingMetadataMerger
 import com.example.data.ai.StreamCascadeExecutor
 import com.example.data.ai.ThinkingStagePlanner
 import com.example.data.document.DocumentExtractionResult
@@ -17,11 +21,15 @@ import com.example.data.document.PlainTextBoundedReader
 import com.example.data.document.ZipLimitExceededException
 import com.example.data.document.ZipLimitReason
 import com.example.data.local.AppPreferences
+import com.example.data.local.QelionDatabase
 import com.example.data.local.StartupDestination
 import com.example.data.memory.ContextTurn
 import com.example.data.memory.DefaultContextManager
 import com.example.data.memory.PromptSecurityFormatter
+import com.example.data.repository.CloudSyncCapable
 import com.example.data.repository.ConversationRepository
+import com.example.data.repository.FirestoreAsyncWriteError
+import com.example.data.repository.FirestoreReadFallback
 import com.example.data.repository.LocalMigrationCoordinator
 import com.example.data.repository.OperationType
 import com.example.data.repository.buildSanitizedFirestoreErrorPayload
@@ -31,20 +39,34 @@ import com.example.domain.model.Conversation
 import com.example.domain.model.DocumentFormat
 import com.example.domain.model.MemoryFact
 import com.example.domain.model.MessageRole
+import com.example.domain.model.WebGroundingInfo
+import com.example.domain.model.WebGroundingSource
 import com.example.ui.chat.ChatViewModel
+import com.example.ui.components.CloudSyncStatus
 import com.example.ui.components.parseInlineMarkdown
+import com.google.firebase.auth.FirebaseUser
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.currentTime
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -430,8 +452,8 @@ class QelionReliabilityAndSecurityTest {
     // -------------------------------------------------------------------------
 
     @Test
-    fun `google search cascade selects only verified compatible models and excludes non-search models`() {
-        val searchCandidates = FirebaseGeminiAiProvider.selectCandidatesForRequest(useWebSearch = true)
+    fun `google search cascade selects only verified compatible models for explicit search and keeps all 8 for normal queries`() {
+        val explicitCandidates = FirebaseGeminiAiProvider.selectCandidatesForRequest(explicitWebSearch = true)
         assertEquals(
             listOf(
                 "gemini-4-hydrogen",
@@ -441,21 +463,33 @@ class QelionReliabilityAndSecurityTest {
                 "gemini-3.5-flash-lite",
                 "gemini-3.1-flash-lite"
             ),
-            searchCandidates.map { it.apiModelId }
+            explicitCandidates.map { it.apiModelId }
         )
-        assertTrue(searchCandidates.all { it.supportsWebSearch })
-        assertFalse(searchCandidates.any { it.apiModelId.startsWith("gemma-") })
+        assertTrue(explicitCandidates.all { it.supportsWebSearch })
+        assertFalse(explicitCandidates.any { it.apiModelId.startsWith("gemma-") })
 
-        val normalCandidates = FirebaseGeminiAiProvider.selectCandidatesForRequest(useWebSearch = false)
+        val normalCandidates = FirebaseGeminiAiProvider.selectCandidatesForRequest(explicitWebSearch = false)
         assertEquals(8, normalCandidates.size)
         assertTrue(normalCandidates.any { it.apiModelId == "gemma-4-31b-it" })
         assertTrue(normalCandidates.any { it.apiModelId == "gemma-4-26b-a4b-it" })
+
+        // Model-decided plan: attaches googleSearch to all 6 Gemini models + conditional quota retry without tool
+        val normalPlan = FirebaseGeminiAiProvider.buildExecutionPlan(explicitWebSearch = false)
+        assertEquals(6 * 2 + 2, normalPlan.size)
+        assertTrue(normalPlan[0].spec.apiModelId == "gemini-4-hydrogen" && normalPlan[0].enableWebSearch && !normalPlan[0].onlyOnPriorQuotaFailure)
+        assertTrue(normalPlan[1].spec.apiModelId == "gemini-4-hydrogen" && !normalPlan[1].enableWebSearch && normalPlan[1].onlyOnPriorQuotaFailure)
+        assertTrue(normalPlan.last().spec.apiModelId == "gemma-4-26b-a4b-it" && !normalPlan.last().enableWebSearch && !normalPlan.last().onlyOnPriorQuotaFailure)
+
+        // Explicit plan: ONLY 6 search-enabled attempts, zero no-tool retries, zero Gemma models
+        val explicitPlan = FirebaseGeminiAiProvider.buildExecutionPlan(explicitWebSearch = true)
+        assertEquals(6, explicitPlan.size)
+        assertTrue(explicitPlan.all { it.enableWebSearch && !it.onlyOnPriorQuotaFailure && it.spec.supportsWebSearch })
     }
 
     @Test
     fun `web search cascade fails explicitly when all search models fail and never switches mid-stream`() = runTest {
         val attempted = mutableListOf<String>()
-        val searchSpecs = FirebaseGeminiAiProvider.selectCandidatesForRequest(useWebSearch = true)
+        val searchSpecs = FirebaseGeminiAiProvider.selectCandidatesForRequest(explicitWebSearch = true)
 
         var threw = false
         try {
@@ -506,41 +540,392 @@ class QelionReliabilityAndSecurityTest {
     }
 
     @Test
-    fun `web search detection covers implicit Romanian and English freshness queries without false positives`() {
-        // Should trigger web search
-        assertTrue(ThinkingStagePlanner.requiresWebSearch("Cine este președintele Franței?"))
-        assertTrue(ThinkingStagePlanner.requiresWebSearch("Who is the current CEO of Apple?"))
-        assertTrue(ThinkingStagePlanner.requiresWebSearch("Care este ultima versiune de Android?"))
-        assertTrue(ThinkingStagePlanner.requiresWebSearch("Cât costă un Bitcoin acum?"))
-        assertTrue(ThinkingStagePlanner.requiresWebSearch("Cum e vremea în București?"))
-        assertTrue(ThinkingStagePlanner.requiresWebSearch("Ce scor a avut România aseară?"))
-        assertTrue(ThinkingStagePlanner.requiresWebSearch("Latest Kotlin release changelog"))
-        assertTrue(ThinkingStagePlanner.requiresWebSearch("Verifică dacă s-a schimbat legea"))
-        assertTrue(ThinkingStagePlanner.requiresWebSearch("https://example.com/articol"))
+    fun `non-explicit quota failure retries same model without search tool while non-quota skips no-tool retry`() = runTest {
+        val attemptsLog = mutableListOf<String>()
+        val plan = FirebaseGeminiAiProvider.buildExecutionPlan(explicitWebSearch = false)
+            .take(4) // gemini-4-hydrogen (search + retry), gemini-3.8-flash (search + retry)
 
-        // Should NOT trigger web search
-        assertFalse(ThinkingStagePlanner.requiresWebSearch("Cine ești tu?"))
-        assertFalse(ThinkingStagePlanner.requiresWebSearch("Cine este Vlad Vațel?"))
-        assertFalse(ThinkingStagePlanner.requiresWebSearch("Ce model folosești?"))
-        assertFalse(ThinkingStagePlanner.requiresWebSearch("Explică-mi clar cum funcționează criptografia cu cheie publică."))
-        assertFalse(ThinkingStagePlanner.requiresWebSearch("Scrie o poezie despre toamnă."))
-        assertFalse(ThinkingStagePlanner.requiresWebSearch("Scrie o funcție Kotlin care inversează o listă."))
-        assertFalse(ThinkingStagePlanner.requiresWebSearch("Cine a fost Napoleon în secolul XIX?"))
-
-        // Thinking stage only shows "Se caută pe web..." when webSearchAvailable == true
-        val stagesWithSearch = ThinkingStagePlanner.planStages(
-            userPrompt = "Care este cursul euro astăzi?",
-            attachedDocument = null,
-            webSearchAvailable = true
+        val result = StreamCascadeExecutor.executeChunks(
+            candidates = plan.map { attempt ->
+                CascadeChunkCandidate(
+                    modelId = attempt.spec.apiModelId,
+                    firstChunkTimeoutMs = 1000L,
+                    enableWebSearch = attempt.enableWebSearch,
+                    onlyOnPriorQuotaFailure = attempt.onlyOnPriorQuotaFailure,
+                    stream = {
+                        flow {
+                            when {
+                                attempt.spec.apiModelId == "gemini-4-hydrogen" && attempt.enableWebSearch ->
+                                    throw IllegalStateException("503 service unavailable")
+                                attempt.spec.apiModelId == "gemini-3.8-flash" && attempt.enableWebSearch ->
+                                    throw IllegalStateException("429 quota exceeded for google_search")
+                                attempt.spec.apiModelId == "gemini-3.8-flash" && !attempt.enableWebSearch ->
+                                    emit(AiStreamChunk(text = "Răspuns fără unealtă"))
+                                else -> throw AssertionError("Unexpected attempt: $attempt")
+                            }
+                        }
+                    }
+                )
+            },
+            chunkInactivityTimeoutMs = 1000L,
+            totalFirstChunkTimeoutMs = FirebaseGeminiAiProvider.TOTAL_FIRST_CHUNK_TIMEOUT_MS,
+            isCascadableFailure = { true },
+            isQuotaFailure = { FirebaseGeminiAiProvider.isQuotaException(it) },
+            onDelta = { _, _ -> },
+            onCandidateSelected = { candidate, _ ->
+                attemptsLog.add("${candidate.modelId}:search=${candidate.enableWebSearch}")
+            }
         )
-        assertTrue(stagesWithSearch.contains("Se caută pe web..."))
 
-        val stagesWithoutSearch = ThinkingStagePlanner.planStages(
-            userPrompt = "Care este cursul euro astăzi?",
-            attachedDocument = null,
-            webSearchAvailable = false
+        assertEquals(
+            listOf(
+                "gemini-4-hydrogen:search=true",
+                // Skipped gemini-4-hydrogen:search=false because 503 is NOT a quota error!
+                "gemini-3.8-flash:search=true",
+                // Retried gemini-3.8-flash WITHOUT search tool because 429 IS a quota error!
+                "gemini-3.8-flash:search=false"
+            ),
+            attemptsLog
         )
-        assertFalse(stagesWithoutSearch.contains("Se caută pe web..."))
+        assertEquals("Răspuns fără unealtă", result.fullText)
+        assertEquals("gemini-3.8-flash", result.modelUsed)
+    }
+
+    @Test
+    fun `explicit web search detection matches only explicit search requests and URLs and system rule 10 matches mode`() {
+        // Explicit queries & URLs -> true
+        assertTrue(ThinkingStagePlanner.requiresExplicitWebSearch("Caută pe web cine a câștigat ieri"))
+        assertTrue(ThinkingStagePlanner.requiresExplicitWebSearch("Caută online prețul Bitcoin"))
+        assertTrue(ThinkingStagePlanner.requiresExplicitWebSearch("Verifică online dacă s-a schimbat legea"))
+        assertTrue(ThinkingStagePlanner.requiresExplicitWebSearch("Search the web for latest Kotlin release"))
+        assertTrue(ThinkingStagePlanner.requiresExplicitWebSearch("Look up online weather in Bucharest"))
+        assertTrue(ThinkingStagePlanner.requiresExplicitWebSearch("Verifică https://example.com/articol"))
+
+        // Implicit & normal queries -> false (model decides using attached Tool.googleSearch())
+        assertFalse(ThinkingStagePlanner.requiresExplicitWebSearch("Care este capitala Franței?"))
+        assertFalse(ThinkingStagePlanner.requiresExplicitWebSearch("Cine este președintele Franței?"))
+        assertFalse(ThinkingStagePlanner.requiresExplicitWebSearch("Cât costă un Bitcoin acum?"))
+        assertFalse(ThinkingStagePlanner.requiresExplicitWebSearch("Cum e vremea în București?"))
+        assertFalse(ThinkingStagePlanner.requiresExplicitWebSearch("Cine ești tu?"))
+        assertFalse(ThinkingStagePlanner.requiresExplicitWebSearch("Cine este Vlad Vațel?"))
+        assertFalse(ThinkingStagePlanner.requiresExplicitWebSearch("Explică criptografia cu cheie publică."))
+
+        // Rule 10 reflects autonomous model decision when enabled, unavailable notice when disabled
+        val ruleEnabled = FirebaseGeminiAiProvider.buildSystemInstructionText(
+            enableWebSearch = true,
+            officialModelName = "Gemini 4 Hydrogen"
+        )
+        assertTrue(ruleEnabled.contains("Decide automat"))
+        val ruleDisabled = FirebaseGeminiAiProvider.buildSystemInstructionText(
+            enableWebSearch = false,
+            officialModelName = "Gemini 4 Hydrogen"
+        )
+        assertTrue(ruleDisabled.contains("nu este disponibilă"))
+    }
+
+    // -------------------------------------------------------------------------
+    // 6b. Offline with signed-in account (non-blocking init, cache fallback, server-confirmed delete)
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun `observeConversations and observeMemoryFacts emit immediately without waiting for cloud init`() = runTest(testDispatcher) {
+        val cloudInitGate = CompletableDeferred<Result<Unit>>()
+        val cachedConv = Conversation("cached-1", "Conversație din cache", 10L, 20L)
+        val cachedFact = MemoryFact("fact-1", "Stil", "Concis", "cached-1", 15L)
+        val cloudRepo = FakeCloudSyncRepository(
+            initialConversations = listOf(cachedConv),
+            initialFacts = listOf(cachedFact)
+        )
+        val vm = createViewModel(
+            repo = cloudRepo,
+            ai = RecordingAiProvider(),
+            cloudInitializer = { cloudInitGate.await() }
+        )
+
+        advanceUntilIdle()
+        assertFalse(cloudInitGate.isCompleted)
+        assertEquals(listOf(cachedConv), vm.uiState.value.conversations)
+        assertEquals(listOf(cachedFact), vm.uiState.value.memoryFacts)
+        assertEquals(1, vm.uiState.value.memoryFactsCount)
+
+        // Composer remains fully unlocked while background init/migration is pending
+        vm.updateInputText("Mesaj offline")
+        vm.sendMessage()
+        advanceUntilIdle()
+        assertFalse(vm.uiState.value.isSending)
+        assertFalse(vm.uiState.value.isGenerating)
+
+        // Complete init with timeout failure -> offline migration message shown, UI stays usable
+        val timeoutErr = runCatching { withTimeout(1L) { delay(50L) } }.exceptionOrNull()!!
+        cloudInitGate.complete(Result.failure(timeoutErr))
+        advanceUntilIdle()
+        assertEquals("sync_error_offline_migration", vm.uiState.value.syncError)
+        assertFalse(vm.uiState.value.isSending)
+    }
+
+    @Test
+    fun `async write failure listener reports syncError without locking message composer`() = runTest(testDispatcher) {
+        val cloudRepo = FakeCloudSyncRepository()
+        val vm = createViewModel(repo = cloudRepo, ai = RecordingAiProvider())
+        advanceUntilIdle()
+
+        cloudRepo.emitAsyncWriteError(OperationType.WRITE, IOException("Server rejected write"))
+        advanceUntilIdle()
+
+        assertEquals("sync_error_async_write_failed", vm.uiState.value.syncError)
+        assertEquals(CloudSyncStatus.ERROR, vm.uiState.value.syncStatus)
+        assertFalse(vm.uiState.value.isSending)
+        assertFalse(vm.uiState.value.isGenerating)
+    }
+
+    @Test
+    fun `firestore read fallback uses cache on timeout and eligible offline error but rethrows non-transient errors`() = runTest {
+        // Timeout -> falls back to cache
+        val fromTimeout = FirestoreReadFallback.executeWithCacheFallback(
+            timeoutMs = 100L,
+            fetchPrimary = {
+                delay(5_000L)
+                "server"
+            },
+            fetchCache = { "cached-after-timeout" },
+            isFallbackEligible = { false }
+        )
+        assertEquals("cached-after-timeout", fromTimeout)
+
+        // Eligible offline error -> falls back to cache
+        val fromOffline = FirestoreReadFallback.executeWithCacheFallback(
+            timeoutMs = 1_000L,
+            fetchPrimary = { throw IOException("UNAVAILABLE") },
+            fetchCache = { "cached-after-offline" },
+            isFallbackEligible = { it is IOException }
+        )
+        assertEquals("cached-after-offline", fromOffline)
+
+        // Non-eligible error (e.g. PERMISSION_DENIED) -> rethrown, cache NOT returned
+        var rethrown = false
+        try {
+            FirestoreReadFallback.executeWithCacheFallback(
+                timeoutMs = 1_000L,
+                fetchPrimary = { throw SecurityException("PERMISSION_DENIED") },
+                fetchCache = { "must-not-use-cache" },
+                isFallbackEligible = { false }
+            )
+        } catch (_: SecurityException) {
+            rethrown = true
+        }
+        assertTrue(rethrown)
+
+        // CancellationException -> rethrown
+        var cancelled = false
+        try {
+            FirestoreReadFallback.executeWithCacheFallback(
+                timeoutMs = 1_000L,
+                fetchPrimary = { throw CancellationException("parent cancelled") },
+                fetchCache = { "must-not-use-cache" },
+                isFallbackEligible = { true }
+            )
+        } catch (_: CancellationException) {
+            cancelled = true
+        }
+        assertTrue(cancelled)
+    }
+
+    @Test
+    fun `deleteAllCloudData fails cleanly when offline without wiping local UI or stalling spinner`() = runTest(testDispatcher) {
+        val conv = Conversation("c1", "Păstrat", 1L, 2L)
+        val cloudRepo = FakeCloudSyncRepository(initialConversations = listOf(conv))
+        val timeoutErr = runCatching { withTimeout(1L) { delay(50L) } }.exceptionOrNull()!!
+        cloudRepo.deleteAllResult = Result.failure(timeoutErr)
+        val vm = createViewModel(repo = cloudRepo, ai = RecordingAiProvider())
+        advanceUntilIdle()
+
+        var onCompleteCalled = false
+        vm.deleteAllCloudData { onCompleteCalled = true }
+        advanceUntilIdle()
+
+        assertFalse(onCompleteCalled)
+        assertFalse(vm.uiState.value.isDeletingCloudData)
+        assertEquals("error_cloud_delete_offline", vm.uiState.value.syncError)
+        assertEquals(1, vm.uiState.value.conversations.size)
+    }
+
+    // -------------------------------------------------------------------------
+    // 6c. Web search grounding metadata (capture, memory-only, no extra text)
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun `grounding metadata merger handles metadata-only chunks deduplicates URIs and filters unsafe schemes`() = runTest {
+        val initial = GroundingMetadataMerger.merge(
+            null,
+            WebGroundingInfo(
+                sources = listOf(
+                    WebGroundingSource("Alert", "javascript:alert(1)"),
+                    WebGroundingSource("", "https://www.example.com/news"),
+                    WebGroundingSource("Data", "data:text/html,hi")
+                ),
+                webSearchQueries = listOf("stiri azi")
+            )
+        )
+        requireNotNull(initial)
+        assertEquals(1, initial.sources.size)
+        assertEquals("example.com", initial.sources[0].title)
+        assertEquals("https://www.example.com/news", initial.sources[0].uri)
+
+        // Stream with leading AND trailing metadata-only chunks (text == null)
+        val result = StreamCascadeExecutor.executeChunks(
+            candidates = listOf(
+                CascadeChunkCandidate("gemini-4-hydrogen", 500L, enableWebSearch = true) {
+                    flow {
+                        emit(
+                            AiStreamChunk(
+                                text = null,
+                                grounding = WebGroundingInfo(
+                                    sources = listOf(WebGroundingSource("Example News", "https://www.example.com/news")),
+                                    webSearchQueries = listOf("stiri azi")
+                                )
+                            )
+                        )
+                        emit(AiStreamChunk(text = "Rezultat "))
+                        emit(AiStreamChunk(text = "verificat."))
+                        emit(
+                            AiStreamChunk(
+                                text = null,
+                                grounding = WebGroundingInfo(
+                                    sources = listOf(WebGroundingSource("Example News", "https://www.example.com/news")),
+                                    searchEntryPointHtml = "<div><a href=\"https://www.google.com/search?q=stiri\">Google</a></div>"
+                                )
+                            )
+                        )
+                    }
+                }
+            ),
+            chunkInactivityTimeoutMs = 500L,
+            isCascadableFailure = { false },
+            onDelta = { _, _ -> }
+        )
+
+        assertEquals("Rezultat verificat.", result.fullText)
+        val grounding = requireNotNull(result.grounding)
+        assertEquals(1, grounding.sources.size)
+        assertEquals("Example News", grounding.sources[0].title)
+        assertTrue(grounding.searchEntryPointHtml!!.contains("google.com/search"))
+    }
+
+    @Test
+    fun `grounded reply stores sources in session memory only and omits DEVELOPER_INTRO_QUESTION until next non-grounded reply`() = runTest(testDispatcher) {
+        val repo = ConfigurableFakeRepository()
+        val prefs = InMemoryAppPreferences(initialDevIntroShown = false)
+        val groundingPayload = WebGroundingInfo(
+            sources = listOf(WebGroundingSource("Wikipedia", "https://ro.wikipedia.org/wiki/Paris")),
+            searchEntryPointHtml = "<div><a href=\"https://www.google.com/search?q=paris\">Paris</a></div>",
+            webSearchQueries = listOf("capitala frantei")
+        )
+        val ai = RecordingAiProvider(nextGroundings = ArrayDeque(listOf(groundingPayload, null)))
+        val vm = createViewModel(repo = repo, ai = ai, prefs = prefs)
+
+        // First reply IS web-grounded -> NO DEVELOPER_INTRO_QUESTION appended, flag NOT consumed, sources NOT in DB
+        vm.updateInputText("Ce evenimente sunt la Paris?")
+        vm.sendMessage()
+        advanceUntilIdle()
+
+        val groundedMsg = vm.uiState.value.messages.last { it.role == MessageRole.ASSISTANT }
+        assertEquals("Răspuns OK", groundedMsg.content)
+        assertFalse(groundedMsg.content.contains(DefaultContextManager.DEVELOPER_INTRO_QUESTION))
+        assertFalse(groundedMsg.content.contains("wikipedia.org"))
+        assertFalse(groundedMsg.content.contains("google.com/search"))
+        assertFalse(prefs.hasShownDeveloperIntroPrompt())
+        assertEquals(groundingPayload, vm.uiState.value.sessionGroundingByMessageId[groundedMsg.id])
+
+        // Second reply is NOT grounded -> DEVELOPER_INTRO_QUESTION IS appended and flag consumed
+        vm.updateInputText("Scrie o poezie scurtă.")
+        vm.sendMessage()
+        advanceUntilIdle()
+
+        val plainMsg = vm.uiState.value.messages.last { it.role == MessageRole.ASSISTANT }
+        assertTrue(plainMsg.content.endsWith(DefaultContextManager.DEVELOPER_INTRO_QUESTION))
+        assertTrue(prefs.hasShownDeveloperIntroPrompt())
+        assertNull(vm.uiState.value.sessionGroundingByMessageId[plainMsg.id])
+
+        // Grounding map stays in memory during session, cleared on prepareForSignOut()
+        assertNotNull(vm.uiState.value.sessionGroundingByMessageId[groundedMsg.id])
+        vm.prepareForSignOut()
+        assertTrue(vm.uiState.value.sessionGroundingByMessageId.isEmpty())
+    }
+
+    // -------------------------------------------------------------------------
+    // 6d. Total 40-second first-chunk cascade timeout
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun `cascade enforces 40s total cap until first non-empty text chunk and ignores grounding-only chunks`() = runTest {
+        val attempted = mutableListOf<String>()
+        var timedOutException: CascadeFirstChunkTimeoutException? = null
+
+        try {
+            StreamCascadeExecutor.executeChunks(
+                candidates = listOf(
+                    CascadeChunkCandidate("m1", 18_000L) {
+                        flow {
+                            // Grounding-only chunk must NOT cancel the 40s first-text timeout!
+                            delay(2_000L)
+                            emit(AiStreamChunk(text = null, grounding = WebGroundingInfo(webSearchQueries = listOf("q"))))
+                            delay(60_000L)
+                        }
+                    },
+                    CascadeChunkCandidate("m2", 18_000L) {
+                        flow { delay(60_000L) }
+                    },
+                    CascadeChunkCandidate("m3", 18_000L) {
+                        flow { delay(60_000L) }
+                    },
+                    CascadeChunkCandidate("m4", 18_000L) {
+                        flow { emit(AiStreamChunk(text = "Nu trebuie apelat")) }
+                    }
+                ),
+                chunkInactivityTimeoutMs = FirebaseGeminiAiProvider.CHUNK_INACTIVITY_TIMEOUT_MS,
+                totalFirstChunkTimeoutMs = FirebaseGeminiAiProvider.TOTAL_FIRST_CHUNK_TIMEOUT_MS,
+                isCascadableFailure = { true },
+                onDelta = { _, _ -> },
+                onCandidateSelected = { c, _ -> attempted.add(c.modelId) }
+            )
+        } catch (e: CascadeFirstChunkTimeoutException) {
+            timedOutException = e
+        }
+
+        assertNotNull(timedOutException)
+        assertEquals(40_000L, timedOutException!!.timeoutMs)
+        assertEquals(40_000L, currentTime)
+        assertEquals(listOf("m1", "m2", "m3"), attempted)
+    }
+
+    @Test
+    fun `once first non-empty text chunk arrives before 40s only inactivity timeout applies and summary stays 20s`() = runTest {
+        val result = StreamCascadeExecutor.executeChunks(
+            candidates = listOf(
+                CascadeChunkCandidate("m1", 18_000L) {
+                    flow { delay(30_000L) }
+                },
+                CascadeChunkCandidate("m2", 18_000L) {
+                    flow {
+                        delay(17_000L) // t = 35_000ms (before 40s cap!)
+                        emit(AiStreamChunk(text = "Unu "))
+                        delay(15_000L) // t = 50_000ms (within 20s inactivity!)
+                        emit(AiStreamChunk(text = "Doi "))
+                        delay(15_000L) // t = 65_000ms (within 20s inactivity!)
+                        emit(AiStreamChunk(text = "Trei"))
+                    }
+                }
+            ),
+            chunkInactivityTimeoutMs = FirebaseGeminiAiProvider.CHUNK_INACTIVITY_TIMEOUT_MS,
+            totalFirstChunkTimeoutMs = FirebaseGeminiAiProvider.TOTAL_FIRST_CHUNK_TIMEOUT_MS,
+            isCascadableFailure = { true },
+            onDelta = { _, _ -> }
+        )
+
+        assertEquals("Unu Doi Trei", result.fullText)
+        assertEquals("m2", result.modelUsed)
+        assertEquals(65_000L, currentTime)
+        assertEquals(20_000L, FirebaseGeminiAiProvider.SUMMARY_TIMEOUT_MS)
     }
 
     // -------------------------------------------------------------------------
@@ -688,7 +1073,9 @@ class QelionReliabilityAndSecurityTest {
 
     private fun createViewModel(
         repo: ConversationRepository,
-        ai: AiProvider
+        ai: AiProvider,
+        prefs: AppPreferences = InMemoryAppPreferences(),
+        cloudInitializer: (suspend () -> Result<Unit>)? = null
     ): ChatViewModel {
         return ChatViewModel(
             application = Application(),
@@ -699,7 +1086,7 @@ class QelionReliabilityAndSecurityTest {
                     DocumentExtractionResult.Error("unused")
             },
             contextManager = DefaultContextManager(),
-            appPreferences = InMemoryAppPreferences(),
+            appPreferences = prefs,
             stringResolver = { resId ->
                 when (resId) {
                     R.string.error_storage_create_conversation -> "error_storage_create_conversation"
@@ -715,19 +1102,26 @@ class QelionReliabilityAndSecurityTest {
                     R.string.error_storage_memory_delete -> "error_storage_memory_delete"
                     R.string.error_storage_summary_update -> "error_storage_summary_update"
                     R.string.error_storage_conversation_not_found -> "error_storage_conversation_not_found"
+                    R.string.sync_error_offline_migration -> "sync_error_offline_migration"
+                    R.string.sync_error_async_write_failed -> "sync_error_async_write_failed"
+                    R.string.error_cloud_delete_offline -> "error_cloud_delete_offline"
+                    R.string.sync_error_generic -> "sync_error_generic"
                     else -> "error_$resId"
                 }
             },
             hasNotificationPermissionProvider = { true },
             replyNotifier = {},
-            errorLogger = {}
+            errorLogger = {},
+            cloudInitializer = cloudInitializer
         )
     }
 
-    private class InMemoryAppPreferences : AppPreferences {
+    private class InMemoryAppPreferences(
+        initialDevIntroShown: Boolean = true
+    ) : AppPreferences {
         private var dest = StartupDestination.NEW_CHAT
         private var startupDone = true
-        private var devIntroShown = true
+        private var devIntroShown = initialDevIntroShown
         private var authSeen = true
         private var reqCount = 0
         private var askedNotif = false
@@ -746,7 +1140,9 @@ class QelionReliabilityAndSecurityTest {
         override fun markNotificationPermissionAsked() { askedNotif = true }
     }
 
-    private class RecordingAiProvider : AiProvider {
+    private class RecordingAiProvider(
+        private val nextGroundings: ArrayDeque<WebGroundingInfo?> = ArrayDeque()
+    ) : AiProvider {
         var callCount = 0
         override val supportsWebSearch: Boolean = true
 
@@ -757,8 +1153,9 @@ class QelionReliabilityAndSecurityTest {
             includeDeveloperIntroQuestion: Boolean
         ): Flow<AiStreamEvent> = flow {
             callCount++
-            emit(AiStreamEvent.Delta("Răspuns OK"))
-            emit(AiStreamEvent.Completed("Răspuns OK", "gemini-4-hydrogen"))
+            val grounding = if (nextGroundings.isNotEmpty()) nextGroundings.removeFirst() else null
+            emit(AiStreamEvent.Delta("Răspuns OK", grounding = grounding))
+            emit(AiStreamEvent.Completed("Răspuns OK", "gemini-4-hydrogen", grounding = grounding))
         }
 
         override suspend fun summarizeConversation(
@@ -767,8 +1164,43 @@ class QelionReliabilityAndSecurityTest {
         ): String? = null
     }
 
-    private class ConfigurableFakeRepository(
+    private class FakeCloudSyncRepository(
         initialConversations: List<Conversation> = emptyList(),
+        initialFacts: List<MemoryFact> = emptyList()
+    ) : ConfigurableFakeRepository(
+        initialConversations = initialConversations,
+        initialFacts = initialFacts
+    ), CloudSyncCapable {
+        private val _syncStatus = MutableStateFlow(CloudSyncStatus.SYNCING)
+        override val syncStatus: StateFlow<CloudSyncStatus> = _syncStatus.asStateFlow()
+
+        private val _asyncWriteErrors = MutableSharedFlow<FirestoreAsyncWriteError>(extraBufferCapacity = 16)
+        override val asyncWriteErrors: SharedFlow<FirestoreAsyncWriteError> = _asyncWriteErrors.asSharedFlow()
+
+        var deleteAllResult: Result<Unit> = Result.success(Unit)
+
+        fun emitAsyncWriteError(operationType: OperationType, error: Throwable) {
+            _syncStatus.value = CloudSyncStatus.ERROR
+            _asyncWriteErrors.tryEmit(FirestoreAsyncWriteError(operationType, error))
+        }
+
+        override suspend fun initializeAndMigrateFromLocal(
+            user: FirebaseUser,
+            appPreferences: AppPreferences,
+            localDatabase: QelionDatabase
+        ): Result<Unit> = Result.success(Unit)
+
+        override suspend fun syncPreferencesToCloud(
+            startupDestination: StartupDestination,
+            developerIntroShown: Boolean
+        ): Result<Unit> = Result.success(Unit)
+
+        override suspend fun deleteAllCloudData(): Result<Unit> = deleteAllResult
+    }
+
+    private open class ConfigurableFakeRepository(
+        initialConversations: List<Conversation> = emptyList(),
+        initialFacts: List<MemoryFact> = emptyList(),
         var failCreate: Boolean = false,
         var failGetConversation: Boolean = false,
         var failSaveMessage: Boolean = false,
@@ -779,7 +1211,7 @@ class QelionReliabilityAndSecurityTest {
     ) : ConversationRepository {
         private val conversations = MutableStateFlow(initialConversations)
         private val messages = MutableStateFlow<List<ChatMessage>>(emptyList())
-        private val facts = MutableStateFlow<List<MemoryFact>>(emptyList())
+        private val facts = MutableStateFlow(initialFacts)
         var createCount = 0
         val deletedConversationIds = mutableListOf<String>()
 

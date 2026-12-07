@@ -8,10 +8,13 @@ import com.example.data.memory.ContextTurn
 import com.example.data.memory.DefaultContextManager
 import com.example.data.memory.PromptSecurityFormatter
 import com.example.domain.model.MessageRole
+import com.example.domain.model.WebGroundingInfo
+import com.example.domain.model.WebGroundingSource
 import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.Content
+import com.google.firebase.ai.type.GenerateContentResponse
 import com.google.firebase.ai.type.QuotaExceededException
 import com.google.firebase.ai.type.RequestTimeoutException
 import com.google.firebase.ai.type.ServerException
@@ -21,29 +24,51 @@ import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
 import com.google.firebase.ai.type.thinkingConfig
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.flow.mapNotNull
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 import java.io.IOException
+import java.net.URI
 import java.net.UnknownHostException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 sealed interface AiStreamEvent {
-    data class Delta(val accumulatedText: String) : AiStreamEvent
-    data class Completed(val fullText: String, val modelUsed: String) : AiStreamEvent
+    data class Delta(
+        val accumulatedText: String,
+        val grounding: WebGroundingInfo? = null
+    ) : AiStreamEvent
+
+    data class Completed(
+        val fullText: String,
+        val modelUsed: String,
+        val grounding: WebGroundingInfo? = null
+    ) : AiStreamEvent
 }
+
+data class AiStreamChunk(
+    val text: String? = null,
+    val grounding: WebGroundingInfo? = null
+)
 
 class AiProviderException(
     override val message: String,
     cause: Throwable? = null
 ) : Exception(message, cause)
+
+class CascadeFirstChunkTimeoutException(
+    val timeoutMs: Long
+) : Exception("Timed out after ${timeoutMs}ms waiting for first text chunk across cascade")
 
 interface AiProvider {
     val supportsWebSearch: Boolean
@@ -70,27 +95,143 @@ data class CascadeModelSpec(
     val supportsWebSearch: Boolean = false
 )
 
+data class CascadeModelAttempt(
+    val spec: CascadeModelSpec,
+    val enableWebSearch: Boolean,
+    val onlyOnPriorQuotaFailure: Boolean = false
+)
+
 data class CascadeStreamCandidate(
     val modelId: String,
     val firstChunkTimeoutMs: Long,
     val stream: () -> Flow<String>
 )
 
+data class CascadeChunkCandidate(
+    val modelId: String,
+    val firstChunkTimeoutMs: Long,
+    val enableWebSearch: Boolean = false,
+    val onlyOnPriorQuotaFailure: Boolean = false,
+    val stream: () -> Flow<AiStreamChunk>
+)
+
 data class CascadeExecutionResult(
     val fullText: String,
-    val modelUsed: String
+    val modelUsed: String,
+    val grounding: WebGroundingInfo? = null
 )
+
+/**
+ * Pure helper for extracting, sanitizing, and merging `candidates[].groundingMetadata`
+ * across streamed chunks (including metadata-only chunks with null/empty text).
+ */
+object GroundingMetadataMerger {
+    fun isSafeWebUri(rawUri: String?): Boolean {
+        if (rawUri.isNullOrBlank()) return false
+        val trimmed = rawUri.trim()
+        val parsed = runCatching { URI(trimmed) }.getOrNull() ?: return false
+        val scheme = parsed.scheme?.lowercase() ?: return false
+        if (scheme != "https" && scheme != "http") return false
+        return !parsed.host.isNullOrBlank()
+    }
+
+    fun fallbackTitleForUri(rawUri: String): String {
+        val host = runCatching { URI(rawUri.trim()).host?.removePrefix("www.") }.getOrNull()
+        return host?.takeIf { it.isNotBlank() } ?: rawUri.trim()
+    }
+
+    fun merge(current: WebGroundingInfo?, incoming: WebGroundingInfo?): WebGroundingInfo? {
+        if (incoming == null) return current
+        if (current == null) return normalize(incoming)
+
+        val sourcesByUri = LinkedHashMap<String, WebGroundingSource>()
+        for (source in current.sources) {
+            if (isSafeWebUri(source.uri)) {
+                sourcesByUri[source.uri.trim()] = source
+            }
+        }
+        for (source in incoming.sources) {
+            val trimmedUri = source.uri.trim()
+            if (isSafeWebUri(trimmedUri)) {
+                val cleanTitle = source.title.trim().ifEmpty { fallbackTitleForUri(trimmedUri) }
+                val existing = sourcesByUri[trimmedUri]
+                if (existing == null || existing.title == fallbackTitleForUri(trimmedUri)) {
+                    sourcesByUri[trimmedUri] = WebGroundingSource(title = cleanTitle, uri = trimmedUri)
+                }
+            }
+        }
+
+        val mergedHtml = incoming.searchEntryPointHtml?.takeIf { it.isNotBlank() }
+            ?: current.searchEntryPointHtml?.takeIf { it.isNotBlank() }
+
+        val mergedQueries = LinkedHashSet<String>()
+        current.webSearchQueries.map { it.trim() }.filter { it.isNotEmpty() }.forEach { mergedQueries.add(it) }
+        incoming.webSearchQueries.map { it.trim() }.filter { it.isNotEmpty() }.forEach { mergedQueries.add(it) }
+
+        val merged = WebGroundingInfo(
+            sources = sourcesByUri.values.toList(),
+            searchEntryPointHtml = mergedHtml,
+            webSearchQueries = mergedQueries.toList()
+        )
+        return merged.takeIf { it.hasUsedWebSearch }
+    }
+
+    fun normalize(raw: WebGroundingInfo): WebGroundingInfo? {
+        val sourcesByUri = LinkedHashMap<String, WebGroundingSource>()
+        for (source in raw.sources) {
+            val trimmedUri = source.uri.trim()
+            if (isSafeWebUri(trimmedUri) && !sourcesByUri.containsKey(trimmedUri)) {
+                val cleanTitle = source.title.trim().ifEmpty { fallbackTitleForUri(trimmedUri) }
+                sourcesByUri[trimmedUri] = WebGroundingSource(title = cleanTitle, uri = trimmedUri)
+            }
+        }
+        val cleanHtml = raw.searchEntryPointHtml?.takeIf { it.isNotBlank() }
+        val cleanQueries = raw.webSearchQueries.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        val normalized = WebGroundingInfo(
+            sources = sourcesByUri.values.toList(),
+            searchEntryPointHtml = cleanHtml,
+            webSearchQueries = cleanQueries
+        )
+        return normalized.takeIf { it.hasUsedWebSearch }
+    }
+
+    fun fromResponse(response: GenerateContentResponse): WebGroundingInfo? {
+        var accumulated: WebGroundingInfo? = null
+        for (candidate in response.candidates) {
+            val meta = candidate.groundingMetadata ?: continue
+            val webSources = meta.groundingChunks.mapNotNull { chunk ->
+                val web = chunk.web ?: return@mapNotNull null
+                val uri = web.uri?.trim() ?: return@mapNotNull null
+                if (!isSafeWebUri(uri)) return@mapNotNull null
+                val title = web.title?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: fallbackTitleForUri(uri)
+                WebGroundingSource(title = title, uri = uri)
+            }
+            val entryPointHtml = meta.searchEntryPoint?.renderedContent?.takeIf { it.isNotBlank() }
+            val queries = meta.webSearchQueries.filter { it.isNotBlank() }
+            val candidateInfo = WebGroundingInfo(
+                sources = webSources,
+                searchEntryPointHtml = entryPointHtml,
+                webSearchQueries = queries
+            )
+            accumulated = merge(accumulated, candidateInfo)
+        }
+        return accumulated
+    }
+}
 
 object StreamTimeoutHelper {
     /**
-     * Collects [source] applying [firstItemTimeoutMs] while waiting for the first item,
-     * and [chunkInactivityTimeoutMs] between subsequent items. Total stream duration is
-     * unbounded as long as chunks keep arriving within the inactivity window.
+     * Collects [source] applying [firstItemTimeoutMs] while waiting for the first primary item
+     * (as determined by [countsAsPrimaryItem]), and [chunkInactivityTimeoutMs] between subsequent
+     * items. Total stream duration after the first primary item is unbounded as long as items keep
+     * arriving within the inactivity window.
      */
     suspend fun <T> collectWithInactivityTimeout(
         source: Flow<T>,
         firstItemTimeoutMs: Long,
         chunkInactivityTimeoutMs: Long,
+        countsAsPrimaryItem: (T) -> Boolean = { true },
         onItem: suspend (T) -> Unit
     ) = coroutineScope {
         val channel = Channel<T>(capacity = Channel.BUFFERED)
@@ -105,9 +246,9 @@ object StreamTimeoutHelper {
             }
         }
         try {
-            var receivedAny = false
+            var receivedPrimary = false
             while (true) {
-                val timeoutMs = if (receivedAny) chunkInactivityTimeoutMs else firstItemTimeoutMs
+                val timeoutMs = if (receivedPrimary) chunkInactivityTimeoutMs else firstItemTimeoutMs
                 val result = withTimeout(timeoutMs) {
                     channel.receiveCatching()
                 }
@@ -117,7 +258,9 @@ object StreamTimeoutHelper {
                     break
                 }
                 val item = result.getOrThrow()
-                receivedAny = true
+                if (countsAsPrimaryItem(item)) {
+                    receivedPrimary = true
+                }
                 onItem(item)
             }
         } finally {
@@ -129,61 +272,217 @@ object StreamTimeoutHelper {
 
 object StreamCascadeExecutor {
     /**
-     * Tries [candidates] in order. Switches to the next candidate only when NO text chunk has been
-     * emitted to the UI yet and the failure is cascadable (timeout, quota, transient/model error,
-     * or empty response). Never switches models mid-stream after partial text was shown.
+     * Text-only convenience wrapper over [executeChunks].
      */
     suspend fun execute(
         candidates: List<CascadeStreamCandidate>,
         chunkInactivityTimeoutMs: Long,
         isCascadableFailure: (Exception) -> Boolean,
         onDelta: suspend (String) -> Unit,
-        onCandidateSelected: (modelId: String, attemptIndex: Int) -> Unit = { _, _ -> }
+        onCandidateSelected: (modelId: String, attemptIndex: Int) -> Unit = { _, _ -> },
+        totalFirstChunkTimeoutMs: Long = Long.MAX_VALUE
     ): CascadeExecutionResult {
+        return executeChunks(
+            candidates = candidates.map { c ->
+                CascadeChunkCandidate(
+                    modelId = c.modelId,
+                    firstChunkTimeoutMs = c.firstChunkTimeoutMs,
+                    stream = { c.stream().map { text -> AiStreamChunk(text = text) } }
+                )
+            },
+            chunkInactivityTimeoutMs = chunkInactivityTimeoutMs,
+            totalFirstChunkTimeoutMs = totalFirstChunkTimeoutMs,
+            isCascadableFailure = isCascadableFailure,
+            isQuotaFailure = { false },
+            onDelta = { accumulatedText, _ -> onDelta(accumulatedText) },
+            onCandidateSelected = { candidate, index -> onCandidateSelected(candidate.modelId, index) }
+        )
+    }
+
+    /**
+     * Tries [candidates] in order, capturing both text and [WebGroundingInfo] (including from
+     * metadata-only chunks whose `text` is null or empty).
+     *
+     * - Enforces a global [totalFirstChunkTimeoutMs] cap across the entire cascade **until the
+     *   first non-empty text chunk arrives**. Once the first non-empty text chunk arrives, the
+     *   global timer is cancelled and only [chunkInactivityTimeoutMs] applies.
+     * - Candidates flagged `onlyOnPriorQuotaFailure = true` are executed **only** when the
+     *   immediately preceding attempt for the same `modelId` failed with a quota error.
+     * - Never switches models mid-stream after partial text was shown.
+     */
+    suspend fun executeChunks(
+        candidates: List<CascadeChunkCandidate>,
+        chunkInactivityTimeoutMs: Long,
+        totalFirstChunkTimeoutMs: Long = Long.MAX_VALUE,
+        isCascadableFailure: (Exception) -> Boolean,
+        isQuotaFailure: (Exception) -> Boolean = { false },
+        onDelta: suspend (accumulatedText: String, grounding: WebGroundingInfo?) -> Unit,
+        onCandidateSelected: (candidate: CascadeChunkCandidate, attemptIndex: Int) -> Unit = { _, _ -> }
+    ): CascadeExecutionResult = coroutineScope {
         require(candidates.isNotEmpty()) { "At least one cascade candidate is required." }
 
-        var lastError: Throwable? = null
-        for ((index, candidate) in candidates.withIndex()) {
-            val hasNext = index < candidates.lastIndex
-            onCandidateSelected(candidate.modelId, index)
+        val activeAttemptJob = AtomicReference<Job?>(null)
+        val totalTimedOut = AtomicBoolean(false)
+        val firstTextReceived = AtomicBoolean(false)
 
-            val accumulated = StringBuilder()
-            var emittedAnyText = false
-
-            try {
-                StreamTimeoutHelper.collectWithInactivityTimeout(
-                    source = candidate.stream(),
-                    firstItemTimeoutMs = candidate.firstChunkTimeoutMs,
-                    chunkInactivityTimeoutMs = chunkInactivityTimeoutMs
-                ) { delta ->
-                    if (delta.isNotEmpty()) {
-                        emittedAnyText = true
-                        accumulated.append(delta)
-                        onDelta(accumulated.toString())
-                    }
+        val deadlineJob: Job? = if (totalFirstChunkTimeoutMs in 1 until Long.MAX_VALUE) {
+            launch {
+                delay(totalFirstChunkTimeoutMs)
+                if (!firstTextReceived.get()) {
+                    totalTimedOut.set(true)
+                    activeAttemptJob.get()?.cancel(
+                        CancellationException("Total first-chunk timeout of ${totalFirstChunkTimeoutMs}ms exceeded")
+                    )
                 }
-                val text = accumulated.toString()
-                if (text.isNotBlank() || !hasNext) {
-                    return CascadeExecutionResult(fullText = text, modelUsed = candidate.modelId)
-                }
-            } catch (e: TimeoutCancellationException) {
-                currentCoroutineContext().ensureActive()
-                if (emittedAnyText || !hasNext) {
-                    throw e
-                }
-                lastError = e
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                if (emittedAnyText || !isCascadableFailure(e) || !hasNext) {
-                    throw e
-                }
-                lastError = e
             }
+        } else {
+            null
         }
 
-        if (lastError != null) throw lastError
-        return CascadeExecutionResult(fullText = "", modelUsed = candidates.last().modelId)
+        fun hasEligibleCandidateAfter(
+            index: Int,
+            currentModelId: String,
+            currentFailedWithQuota: Boolean
+        ): Boolean {
+            for (nextIdx in (index + 1) until candidates.size) {
+                val next = candidates[nextIdx]
+                if (!next.onlyOnPriorQuotaFailure) return true
+                if (currentFailedWithQuota && next.modelId == currentModelId) return true
+            }
+            return false
+        }
+
+        try {
+            var lastError: Throwable? = null
+            var previousModelId: String? = null
+            var previousFailedWithQuota = false
+
+            for ((index, candidate) in candidates.withIndex()) {
+                if (candidate.onlyOnPriorQuotaFailure &&
+                    (!previousFailedWithQuota || previousModelId != candidate.modelId)
+                ) {
+                    continue
+                }
+
+                if (totalTimedOut.get() && !firstTextReceived.get()) {
+                    throw CascadeFirstChunkTimeoutException(totalFirstChunkTimeoutMs)
+                }
+
+                onCandidateSelected(candidate, index)
+
+                val accumulated = StringBuilder()
+                var mergedGrounding: WebGroundingInfo? = null
+                var emittedAnyText = false
+                var attemptFailure: Throwable? = null
+
+                val attemptJob = launch {
+                    try {
+                        StreamTimeoutHelper.collectWithInactivityTimeout(
+                            source = candidate.stream(),
+                            firstItemTimeoutMs = candidate.firstChunkTimeoutMs,
+                            chunkInactivityTimeoutMs = chunkInactivityTimeoutMs,
+                            countsAsPrimaryItem = { chunk -> !chunk.text.isNullOrEmpty() }
+                        ) { chunk ->
+                            val previousGrounding = mergedGrounding
+                            mergedGrounding = GroundingMetadataMerger.merge(mergedGrounding, chunk.grounding)
+                            val deltaText = chunk.text
+                            if (!deltaText.isNullOrEmpty()) {
+                                if (!emittedAnyText) {
+                                    emittedAnyText = true
+                                    firstTextReceived.set(true)
+                                    deadlineJob?.cancel()
+                                }
+                                accumulated.append(deltaText)
+                                onDelta(accumulated.toString(), mergedGrounding)
+                            } else if (emittedAnyText && mergedGrounding != previousGrounding) {
+                                // Emit trailing grounding metadata updates without altering text.
+                                onDelta(accumulated.toString(), mergedGrounding)
+                            }
+                        }
+                    } catch (t: Throwable) {
+                        attemptFailure = t
+                    }
+                }
+                activeAttemptJob.set(attemptJob)
+                if (totalTimedOut.get() && !firstTextReceived.get()) {
+                    attemptJob.cancel(
+                        CancellationException("Total first-chunk timeout of ${totalFirstChunkTimeoutMs}ms exceeded")
+                    )
+                }
+                attemptJob.join()
+                activeAttemptJob.set(null)
+
+                // Re-throw parent cancellation (e.g. user pressed Stop).
+                currentCoroutineContext().ensureActive()
+
+                if (totalTimedOut.get() && !emittedAnyText) {
+                    throw CascadeFirstChunkTimeoutException(totalFirstChunkTimeoutMs)
+                }
+
+                val failure = attemptFailure
+                if (failure == null) {
+                    val text = accumulated.toString()
+                    val hasNext = hasEligibleCandidateAfter(
+                        index = index,
+                        currentModelId = candidate.modelId,
+                        currentFailedWithQuota = false
+                    )
+                    if (text.isNotBlank() || !hasNext) {
+                        return@coroutineScope CascadeExecutionResult(
+                            fullText = text,
+                            modelUsed = candidate.modelId,
+                            grounding = mergedGrounding
+                        )
+                    }
+                    previousModelId = candidate.modelId
+                    previousFailedWithQuota = false
+                    continue
+                }
+
+                when (failure) {
+                    is TimeoutCancellationException -> {
+                        val hasNext = hasEligibleCandidateAfter(
+                            index = index,
+                            currentModelId = candidate.modelId,
+                            currentFailedWithQuota = false
+                        )
+                        if (emittedAnyText || !hasNext) {
+                            throw failure
+                        }
+                        lastError = failure
+                        previousModelId = candidate.modelId
+                        previousFailedWithQuota = false
+                    }
+                    is CancellationException -> {
+                        if (totalTimedOut.get() && !emittedAnyText) {
+                            throw CascadeFirstChunkTimeoutException(totalFirstChunkTimeoutMs)
+                        }
+                        throw failure
+                    }
+                    is Exception -> {
+                        val quotaFailure = isQuotaFailure(failure)
+                        val hasNext = hasEligibleCandidateAfter(
+                            index = index,
+                            currentModelId = candidate.modelId,
+                            currentFailedWithQuota = quotaFailure
+                        )
+                        if (emittedAnyText || !isCascadableFailure(failure) || !hasNext) {
+                            throw failure
+                        }
+                        lastError = failure
+                        previousModelId = candidate.modelId
+                        previousFailedWithQuota = quotaFailure
+                    }
+                    else -> throw failure
+                }
+            }
+
+            if (lastError != null) throw lastError
+            CascadeExecutionResult(fullText = "", modelUsed = candidates.last().modelId, grounding = null)
+        } finally {
+            deadlineJob?.cancel()
+            activeAttemptJob.getAndSet(null)?.cancel()
+        }
     }
 }
 
@@ -230,8 +529,9 @@ class FirebaseGeminiAiProvider(
 
     companion object {
         private const val TAG = "QelionGeminiProvider"
-        private const val CHUNK_INACTIVITY_TIMEOUT_MS = 20_000L
-        private const val SUMMARY_TIMEOUT_MS = 20_000L
+        const val TOTAL_FIRST_CHUNK_TIMEOUT_MS = 40_000L
+        const val CHUNK_INACTIVITY_TIMEOUT_MS = 20_000L
+        const val SUMMARY_TIMEOUT_MS = 20_000L
 
         /**
          * Google Free Tier cascade ordered strictly from strongest reasoning to fastest/lightest.
@@ -240,7 +540,7 @@ class FirebaseGeminiAiProvider(
          * Google Search (`Tool.googleSearch()`) support:
          * - Gemini 4 & Gemini 3.x Flash / Flash-Lite: supported (`true`).
          * - Open-weights Gemma 4 (`gemma-4-*`): omitted from official Firebase AI Logic Google
-         *   Search grounding support list (`false`); kept for normal non-search requests.
+         *   Search grounding support list (`false`); kept for non-explicit requests.
          */
         val MODEL_CASCADE: List<CascadeModelSpec> = listOf(
             CascadeModelSpec(
@@ -315,15 +615,15 @@ class FirebaseGeminiAiProvider(
 
         /**
          * Selects eligible models in reasoning order:
-         * - When [useWebSearch] is `true`, returns **exclusively** models with `supportsWebSearch == true`
-         *   so a search-required query NEVER silently falls back to a non-search model.
-         * - When [useWebSearch] is `false`, returns the full cascade.
+         * - When [explicitWebSearch] is `true`, returns **exclusively** models with
+         *   `supportsWebSearch == true` so an explicit search query NEVER falls back to Gemma 4.
+         * - When [explicitWebSearch] is `false`, returns the full 8-model cascade.
          */
         fun selectCandidatesForRequest(
-            useWebSearch: Boolean,
+            explicitWebSearch: Boolean,
             cascade: List<CascadeModelSpec> = MODEL_CASCADE
         ): List<CascadeModelSpec> {
-            return if (useWebSearch) {
+            return if (explicitWebSearch) {
                 cascade.filter { it.supportsWebSearch }
             } else {
                 cascade
@@ -331,9 +631,61 @@ class FirebaseGeminiAiProvider(
         }
 
         /**
+         * Builds the cascade execution plan:
+         * - For **explicit** web search requests: attaches `Tool.googleSearch()` to every
+         *   `supportsWebSearch == true` model only, with NO non-search retry.
+         * - For **normal** (non-explicit) requests: attaches `Tool.googleSearch()` to every
+         *   `supportsWebSearch == true` model so the model itself decides whether to search,
+         *   and appends a conditional retry **without** `Tool.googleSearch()` executed only if
+         *   that model's search-enabled call fails due to quota. Non-search models (Gemma 4) run
+         *   without the tool at the end of the cascade.
+         */
+        fun buildExecutionPlan(
+            explicitWebSearch: Boolean,
+            cascade: List<CascadeModelSpec> = MODEL_CASCADE
+        ): List<CascadeModelAttempt> {
+            val selected = selectCandidatesForRequest(explicitWebSearch = explicitWebSearch, cascade = cascade)
+            return buildList {
+                for (spec in selected) {
+                    if (spec.supportsWebSearch) {
+                        add(
+                            CascadeModelAttempt(
+                                spec = spec,
+                                enableWebSearch = true,
+                                onlyOnPriorQuotaFailure = false
+                            )
+                        )
+                        if (!explicitWebSearch) {
+                            add(
+                                CascadeModelAttempt(
+                                    spec = spec,
+                                    enableWebSearch = false,
+                                    onlyOnPriorQuotaFailure = true
+                                )
+                            )
+                        }
+                    } else {
+                        add(
+                            CascadeModelAttempt(
+                                spec = spec,
+                                enableWebSearch = false,
+                                onlyOnPriorQuotaFailure = false
+                            )
+                        )
+                    }
+                }
+            }
+        }
+
+        /**
          * Builds the immutable trusted `systemInstruction` text.
          * Accepts ONLY trusted control parameters — never user prompts, document text,
          * conversation summaries, or long-term memory facts.
+         *
+         * IMPORTANT: When [enableWebSearch] is `true`, rule 12 (`DEVELOPER_INTRO_QUESTION`) is
+         * intentionally omitted so the model never appends extra promotional text to a response
+         * grounded with Google Search. For non-grounded responses, `ChatViewModel` appends the
+         * intro question after streaming completes only if no web search grounding was used.
          */
         fun buildSystemInstructionText(
             enableWebSearch: Boolean,
@@ -341,14 +693,14 @@ class FirebaseGeminiAiProvider(
             includeDeveloperIntroQuestion: Boolean = false
         ): String {
             val searchRule = if (enableWebSearch) {
-                "10. Pentru această cerere ai acces activ la căutarea pe web (Google Search). Folosește-o pentru informații de actualitate, știri, date recente, prețuri, evenimente sau verificări online."
+                "10. Ai acces la căutarea pe web (Google Search). Decide automat când este necesar să o folosești: utilizeaz-o pentru informații de actualitate, știri, date recente, prețuri, vreme, scoruri, evenimente sau verificări online; răspunde direct, fără căutare, pentru cunoștințe generale stabile, creație, programare obișnuită sau întrebări strict despre documentul atașat."
             } else {
-                "10. Căutarea pe web nu este atașată acestei cereri. Dacă utilizatorul solicită date în timp real de pe internet pe care nu le deții sigur în context, menționează politicos că poate include o formulare precum «caută pe web» pentru verificare online."
+                "10. Căutarea pe web nu este disponibilă pentru această cerere. Răspunde pe baza cunoștințelor și a contextului disponibil și menționează sincer dacă o informație necesită verificare online în timp real."
             }
             val modelIdentityRule =
                 "11. Păstrează discret numele modelului în conversațiile obișnuite. Însă dacă utilizatorul te întreabă explicit ce model folosești, pe ce model rulezi sau care este motorul tău curent, răspunde clar cu denumirea oficială a modelului activ acum: „Rulez modelul $officialModelName prin API.” (folosește întotdeauna această denumire oficială, niciodată identificatorul tehnic cu cratimă)."
 
-            val devIntroRule = if (includeDeveloperIntroQuestion) {
+            val devIntroRule = if (includeDeveloperIntroQuestion && !enableWebSearch) {
                 "\n12. Acesta este primul mesaj al utilizatorului după instalarea aplicației. " +
                     "La sfârșitul răspunsului tău, adaugă pe o linie nouă exact întrebarea: " +
                     "„${DefaultContextManager.DEVELOPER_INTRO_QUESTION}”"
@@ -395,6 +747,13 @@ class FirebaseGeminiAiProvider(
             "search grounding",
             "google_search"
         )
+
+        internal fun isQuotaException(e: Exception): Boolean {
+            val rawLower = e.message.orEmpty().lowercase()
+            return e is QuotaExceededException ||
+                QUOTA_HTTP_STATUS_REGEX.containsMatchIn(rawLower) ||
+                QUOTA_ERROR_PHRASES.any { phrase -> phrase in rawLower }
+        }
 
         private val BASE_SYSTEM_INSTRUCTION = """
             Ești QELION, un asistent de Inteligență Artificială (IA) conversațional general, inteligent, precis și prietenos, dezvoltat de Vlad Vațel.
@@ -454,7 +813,8 @@ class FirebaseGeminiAiProvider(
         enableWebSearch: Boolean,
         includeDeveloperIntroQuestion: Boolean
     ): GenerativeModel {
-        val cacheKey = "${spec.apiModelId}|search=$enableWebSearch|intro=$includeDeveloperIntroQuestion"
+        val effectiveDevIntro = includeDeveloperIntroQuestion && !enableWebSearch
+        val cacheKey = "${spec.apiModelId}|search=$enableWebSearch|intro=$effectiveDevIntro"
         return defaultModelCache.getOrPut(cacheKey) {
             val config = spec.thinkingLevel?.let { level ->
                 generationConfig {
@@ -470,7 +830,7 @@ class FirebaseGeminiAiProvider(
                 systemInstruction = buildSystemContent(
                     enableWebSearch = enableWebSearch,
                     officialModelName = spec.officialName,
-                    includeDeveloperIntroQuestion = includeDeveloperIntroQuestion
+                    includeDeveloperIntroQuestion = effectiveDevIntro
                 )
             )
         }
@@ -510,9 +870,9 @@ class FirebaseGeminiAiProvider(
         userPrompt: String,
         includeDeveloperIntroQuestion: Boolean
     ): Flow<AiStreamEvent> = flow {
-        val useWebSearch = ThinkingStagePlanner.requiresWebSearch(userPrompt)
-        val selectedSpecs = selectCandidatesForRequest(useWebSearch = useWebSearch)
-        if (selectedSpecs.isEmpty()) {
+        val explicitWebSearch = ThinkingStagePlanner.requiresExplicitWebSearch(userPrompt)
+        val plan = buildExecutionPlan(explicitWebSearch = explicitWebSearch)
+        if (plan.isEmpty()) {
             throw AiProviderException(context.getString(R.string.error_web_search_unavailable))
         }
 
@@ -525,42 +885,61 @@ class FirebaseGeminiAiProvider(
             userPrompt = userPrompt
         )
 
-        val candidates = selectedSpecs.map { spec ->
-            // When useWebSearch is true, every selected spec has supportsWebSearch == true.
-            val enableSearchForCandidate = useWebSearch && spec.supportsWebSearch
-            CascadeStreamCandidate(
-                modelId = spec.apiModelId,
-                firstChunkTimeoutMs = spec.firstChunkTimeoutMs,
+        val candidates = plan.map { attempt ->
+            CascadeChunkCandidate(
+                modelId = attempt.spec.apiModelId,
+                firstChunkTimeoutMs = attempt.spec.firstChunkTimeoutMs,
+                enableWebSearch = attempt.enableWebSearch,
+                onlyOnPriorQuotaFailure = attempt.onlyOnPriorQuotaFailure,
                 stream = {
                     val model = getModelForRequest(
-                        spec = spec,
-                        enableWebSearch = enableSearchForCandidate,
+                        spec = attempt.spec,
+                        enableWebSearch = attempt.enableWebSearch,
                         includeDeveloperIntroQuestion = includeDeveloperIntroQuestion
                     )
                     model.startChat(history = mappedHistory)
                         .sendMessageStream(composedUserTurn)
-                        .mapNotNull { it.text?.takeIf { text -> text.isNotEmpty() } }
+                        .map { response ->
+                            AiStreamChunk(
+                                text = response.text?.takeIf { it.isNotEmpty() },
+                                grounding = GroundingMetadataMerger.fromResponse(response)
+                            )
+                        }
                 }
             )
         }
 
         val result = try {
-            StreamCascadeExecutor.execute(
+            StreamCascadeExecutor.executeChunks(
                 candidates = candidates,
                 chunkInactivityTimeoutMs = CHUNK_INACTIVITY_TIMEOUT_MS,
+                totalFirstChunkTimeoutMs = TOTAL_FIRST_CHUNK_TIMEOUT_MS,
                 isCascadableFailure = ::isCascadableFailure,
-                onDelta = { accumulated ->
-                    emit(AiStreamEvent.Delta(accumulated))
+                isQuotaFailure = ::isQuotaException,
+                onDelta = { accumulated, grounding ->
+                    emit(AiStreamEvent.Delta(accumulatedText = accumulated, grounding = grounding))
                 },
-                onCandidateSelected = { modelId, index ->
+                onCandidateSelected = { candidate, index ->
                     if (index > 0) {
-                        Log.w(TAG, "Cascaded to fallback model #$index: $modelId (webSearch=$useWebSearch)")
+                        Log.w(
+                            TAG,
+                            "Cascaded to attempt #$index: ${candidate.modelId} " +
+                                "(searchTool=${candidate.enableWebSearch}, explicit=$explicitWebSearch)"
+                        )
                     }
                 }
             )
+        } catch (e: CascadeFirstChunkTimeoutException) {
+            Log.e(TAG, "AI cascade hit ${TOTAL_FIRST_CHUNK_TIMEOUT_MS}ms total first-chunk timeout (explicitWebSearch=$explicitWebSearch)")
+            val message = if (explicitWebSearch) {
+                context.getString(R.string.error_web_search_unavailable)
+            } else {
+                context.getString(R.string.error_timeout)
+            }
+            throw AiProviderException(message, e)
         } catch (e: TimeoutCancellationException) {
-            Log.e(TAG, "AI generation timed out (webSearch=$useWebSearch)")
-            val message = if (useWebSearch) {
+            Log.e(TAG, "AI generation timed out (explicitWebSearch=$explicitWebSearch)")
+            val message = if (explicitWebSearch) {
                 context.getString(R.string.error_web_search_unavailable)
             } else {
                 context.getString(R.string.error_timeout)
@@ -569,15 +948,24 @@ class FirebaseGeminiAiProvider(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e(TAG, "AI generation failed across cascade (webSearch=$useWebSearch, ${LogRedactor.summarizeThrowable(e)})")
-            throw AiProviderException(mapErrorMessage(e, useWebSearch = useWebSearch), e)
+            Log.e(
+                TAG,
+                "AI generation failed across cascade (explicitWebSearch=$explicitWebSearch, ${LogRedactor.summarizeThrowable(e)})"
+            )
+            throw AiProviderException(mapErrorMessage(e, explicitWebSearch = explicitWebSearch), e)
         }
 
         if (result.fullText.isBlank()) {
             throw AiProviderException(context.getString(R.string.error_empty_response))
         }
 
-        emit(AiStreamEvent.Completed(fullText = result.fullText, modelUsed = result.modelUsed))
+        emit(
+            AiStreamEvent.Completed(
+                fullText = result.fullText,
+                modelUsed = result.modelUsed,
+                grounding = result.grounding
+            )
+        )
     }
 
     override suspend fun summarizeConversation(
@@ -619,9 +1007,7 @@ class FirebaseGeminiAiProvider(
         if (e is RequestTimeoutException || e is QuotaExceededException || e is ServerException) {
             return true
         }
-        if (QUOTA_HTTP_STATUS_REGEX.containsMatchIn(message) ||
-            QUOTA_ERROR_PHRASES.any { phrase -> phrase in message }
-        ) {
+        if (isQuotaException(e)) {
             return true
         }
         if (TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) ||
@@ -633,16 +1019,10 @@ class FirebaseGeminiAiProvider(
             MODEL_UNAVAILABLE_PHRASES.any { phrase -> phrase in message }
     }
 
-    private fun isQuotaFailure(e: Exception, rawLower: String): Boolean {
-        return e is QuotaExceededException ||
-            QUOTA_HTTP_STATUS_REGEX.containsMatchIn(rawLower) ||
-            QUOTA_ERROR_PHRASES.any { phrase -> phrase in rawLower }
-    }
-
-    private fun mapErrorMessage(e: Exception, useWebSearch: Boolean): String {
+    private fun mapErrorMessage(e: Exception, explicitWebSearch: Boolean): String {
         val raw = e.message.orEmpty().lowercase()
         return when {
-            isQuotaFailure(e, raw) -> if (useWebSearch) {
+            isQuotaException(e) -> if (explicitWebSearch) {
                 context.getString(R.string.error_web_search_quota_exceeded)
             } else {
                 context.getString(R.string.error_quota_exceeded)
@@ -650,7 +1030,7 @@ class FirebaseGeminiAiProvider(
             "app check" in raw || "403" in raw -> context.getString(R.string.error_app_check)
             e is UnknownHostException || e is IOException || "network" in raw || "unable to resolve host" in raw ->
                 context.getString(R.string.error_network)
-            useWebSearch -> context.getString(R.string.error_web_search_unavailable)
+            explicitWebSearch -> context.getString(R.string.error_web_search_unavailable)
             e is ServerException || "503" in raw || "overloaded" in raw || "unavailable" in raw || "high demand" in raw ->
                 context.getString(R.string.error_server_busy)
             else -> context.getString(R.string.error_generic)
