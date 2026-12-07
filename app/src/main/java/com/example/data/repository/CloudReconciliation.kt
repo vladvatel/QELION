@@ -520,44 +520,100 @@ class PendingReconciliationJournal(
 ) {
     private val lock = Any()
     private val inFlightScopes = LinkedHashMap<Long, Pair<String, CloudReconciliationScope>>()
+    private val restoredUids = HashSet<String>()
 
     val inFlightCount: Int
         get() = synchronized(lock) { inFlightScopes.size }
 
+    /**
+     * Loads any persisted scopes for [uid] from [store] and registers them as
+     * [ReconciliationOrigin.RESTORED], skipping scopes that are currently active in
+     * [inFlightScopes] for [uid] so a live write is never prematurely duplicated as restored.
+     */
     fun restoreForSession(uid: String) {
         val backingStore = store ?: return
         synchronized(lock) {
-            backingStore.loadScopes(uid).forEach { restoredScope ->
-                tracker.registerRestoredReconciliation(restoredScope, uid)
-            }
+            restoreFromStoreLocked(uid, backingStore)
+            restoredUids.add(uid)
         }
     }
 
     /**
-     * Registers [scope] in [tracker] AND persists it under [uid] strictly BEFORE the caller
-     * submits the write to Firebase.
+     * Idempotent startup restore that loads persisted scopes for [uid] once per journal instance.
+     * Safe to invoke concurrently from background initialization and before the first write.
+     */
+    fun ensureRestoredForSession(uid: String) {
+        synchronized(lock) {
+            ensureRestoredLocked(uid)
+        }
+    }
+
+    /**
+     * Registers [scope] in [tracker] AND persists it durably under [uid] strictly BEFORE the
+     * caller submits the write to Firebase.
+     *
+     * If durable persistence fails (throws), rolls back the in-flight entry and finalizes the
+     * token as [WriteOutcome.FAILED] so `pendingWriteCount` is never leaked and the caller does
+     * not dispatch an unjournaled write to Firebase.
      */
     fun beginPreventiveWrite(
         uid: String,
         scope: CloudReconciliationScope
     ): CloudSyncStateTracker.WriteToken {
         synchronized(lock) {
+            ensureRestoredLocked(uid)
             val token = tracker.beginWrite(scope)
             inFlightScopes[token.id] = uid to scope
-            persistLocked(uid)
+            try {
+                persistLocked(uid)
+            } catch (t: Throwable) {
+                inFlightScopes.remove(token.id)
+                tracker.onWriteFailure(token)
+                throw t
+            }
             return token
         }
     }
 
     /**
      * Records an already-created [token] (e.g. from `executeTrackedServerOperation`) in the
-     * preventive journal before the server operation's body begins.
+     * preventive journal and persists it durably before the server operation's body begins.
+     *
+     * On persistence failure, removes the in-flight entry and rethrows so the server operation
+     * never starts without a durable journal record.
      */
     fun recordInFlightToken(token: CloudSyncStateTracker.WriteToken) {
         val uid = token.sessionId ?: return
         synchronized(lock) {
+            ensureRestoredLocked(uid)
             inFlightScopes[token.id] = uid to token.scope
-            persistLocked(uid)
+            try {
+                persistLocked(uid)
+            } catch (t: Throwable) {
+                inFlightScopes.remove(token.id)
+                throw t
+            }
+        }
+    }
+
+    private fun ensureRestoredLocked(uid: String) {
+        val backingStore = store ?: return
+        if (uid in restoredUids) return
+        if (tracker.currentSessionId != uid) return
+        restoreFromStoreLocked(uid, backingStore)
+        restoredUids.add(uid)
+    }
+
+    private fun restoreFromStoreLocked(uid: String, backingStore: PendingReconciliationStore) {
+        val activeForUid = inFlightScopes.values
+            .asSequence()
+            .filter { it.first == uid }
+            .map { it.second }
+            .toSet()
+        backingStore.loadScopes(uid).forEach { restoredScope ->
+            if (restoredScope !in activeForUid) {
+                tracker.registerRestoredReconciliation(restoredScope, uid)
+            }
         }
     }
 
@@ -1121,6 +1177,7 @@ object CloudOperationReconciler {
         fetchServerMessageIds: suspend (conversationId: String) -> Set<String>,
         fetchServerFactIds: suspend () -> Set<String>,
         resumeMigration: (suspend () -> Unit)? = null,
+        canResumeUnmappedIds: Boolean = false,
         clearLocalStorage: suspend () -> Unit,
         timeoutMs: Long = DEFAULT_VERIFY_TIMEOUT_MS,
         isSessionActive: () -> Boolean
@@ -1134,6 +1191,7 @@ object CloudOperationReconciler {
             messageIdOf = messageIdOf,
             factIdOf = factIdOf,
             isValidServerId = isValidServerId,
+            canResumeUnmappedIds = canResumeUnmappedIds,
             fetchServerConversationIds = fetchServerConversationIds,
             fetchServerMessageIds = fetchServerMessageIds,
             fetchServerFactIds = fetchServerFactIds,
@@ -1163,6 +1221,7 @@ object CloudOperationReconciler {
                         messageIdOf = messageIdOf,
                         factIdOf = factIdOf,
                         isValidServerId = isValidServerId,
+                        canResumeUnmappedIds = false,
                         fetchServerConversationIds = fetchServerConversationIds,
                         fetchServerMessageIds = fetchServerMessageIds,
                         fetchServerFactIds = fetchServerFactIds,
@@ -1211,6 +1270,7 @@ object CloudOperationReconciler {
         messageIdOf: (M) -> String,
         factIdOf: (F) -> String,
         isValidServerId: (String) -> Boolean,
+        canResumeUnmappedIds: Boolean,
         fetchServerConversationIds: suspend () -> Set<String>,
         fetchServerMessageIds: suspend (conversationId: String) -> Set<String>,
         fetchServerFactIds: suspend () -> Set<String>,
@@ -1242,7 +1302,7 @@ object CloudOperationReconciler {
             if (localConvIds.any { !isValidServerId(it) }) {
                 return MigrationVerifyState.Missing(
                     reason = "non_deterministic_conversation_id",
-                    canResume = false,
+                    canResume = canResumeUnmappedIds,
                     resumeAttempted = resumeAttempted
                 )
             }
@@ -1269,7 +1329,7 @@ object CloudOperationReconciler {
                 if (localMsgIds.any { !isValidServerId(it) }) {
                     return MigrationVerifyState.Missing(
                         reason = "non_deterministic_message_id",
-                        canResume = false,
+                        canResume = canResumeUnmappedIds,
                         resumeAttempted = resumeAttempted
                     )
                 }
@@ -1294,7 +1354,7 @@ object CloudOperationReconciler {
             if (localFactIds.any { !isValidServerId(it) }) {
                 return MigrationVerifyState.Missing(
                     reason = "non_deterministic_fact_id",
-                    canResume = false,
+                    canResume = canResumeUnmappedIds,
                     resumeAttempted = resumeAttempted
                 )
             }
@@ -1377,7 +1437,7 @@ object CloudOperationReconciler {
         tracker: CloudSyncStateTracker,
         requirement: ReconciliationRequirement,
         isSessionActive: () -> Boolean,
-        onReconciled: (ReconciliationRequirement) -> Unit = {},
+        onReconciled: suspend (ReconciliationRequirement) -> Unit = {},
         verifier: suspend (ReconciliationRequirement) -> ReconciliationOutcome
     ): ReconciliationOutcome {
         if (!isSessionActive() || tracker.currentSessionId != requirement.sessionId) {

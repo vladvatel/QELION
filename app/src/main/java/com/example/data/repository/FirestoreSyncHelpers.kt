@@ -397,8 +397,8 @@ suspend fun <T> executeTrackedServerOperation(
     scope: CloudReconciliationScope = CloudReconciliationScope.Unscoped(),
     mayMutateServerData: Boolean = true,
     reconcileSupersededOnSuccess: Boolean = true,
-    onOperationStarted: (CloudSyncStateTracker.WriteToken) -> Unit = {},
-    onOperationSettled: (CloudSyncStateTracker.WriteToken, WriteOutcome) -> Unit = { _, _ -> },
+    onOperationStarted: suspend (CloudSyncStateTracker.WriteToken) -> Unit = {},
+    onOperationSettled: suspend (CloudSyncStateTracker.WriteToken, WriteOutcome) -> Unit = { _, _ -> },
     onFailure: (Throwable) -> Unit = {},
     block: suspend () -> T
 ): Result<T> {
@@ -408,7 +408,16 @@ suspend fun <T> executeTrackedServerOperation(
         return Result.failure(err)
     }
     val token = tracker.beginWrite(scope)
-    onOperationStarted(token)
+    try {
+        onOperationStarted(token)
+    } catch (e: CancellationException) {
+        if (isSessionActive()) tracker.onWriteCancelled(token) else tracker.discardForeignToken(token)
+        throw e
+    } catch (e: Exception) {
+        onFailure(e)
+        if (isSessionActive()) tracker.onWriteFailure(token) else tracker.discardForeignToken(token)
+        return Result.failure(e)
+    }
     return try {
         val value = block()
         if (!isSessionActive()) {

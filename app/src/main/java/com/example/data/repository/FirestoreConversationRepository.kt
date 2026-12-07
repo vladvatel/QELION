@@ -1,6 +1,8 @@
 package com.example.data.repository
 
 import android.content.Context
+import android.system.Os
+import android.system.OsConstants
 import androidx.annotation.Keep
 import com.example.R
 import com.example.data.local.AppPreferences
@@ -33,8 +35,10 @@ import com.google.firebase.firestore.ServerTimestamp
 import com.google.firebase.firestore.Source
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
@@ -48,11 +52,14 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import java.io.File
 import java.util.UUID
+import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicBoolean
 
 @Keep
@@ -240,45 +247,63 @@ interface CloudSyncCapable {
     ): Result<ReconciliationBatchReport> = Result.success(ReconciliationBatchReport())
 }
 
-/**
- * Per-UID private SharedPreferences store for serialized [CloudReconciliationScope] entries.
- * Never persists plaintext user titles, summaries, or memory fact contents (only IDs, timestamps,
- * booleans, enum names, and SHA-256 digests).
- */
-internal class SharedPrefsPendingReconciliationStore(
-    context: Context
-) : PendingReconciliationStore {
-    private val prefs = context.applicationContext.getSharedPreferences(
-        PREFS_NAME,
-        Context.MODE_PRIVATE
-    )
+private const val RECONCILIATION_STORAGE_DIR = "qelion_sync_reconciliation"
+private const val LEGACY_RECONCILIATION_PREFS = "qelion_sync_reconciliation"
+private const val LEGACY_RECONCILIATION_KEY_PREFIX = "pending_scopes_"
 
-    override fun loadScopes(uid: String): List<CloudReconciliationScope> {
-        val stored = prefs.getStringSet(keyFor(uid), null)?.toList().orEmpty()
-        return stored.mapNotNull(CloudReconciliationScope::deserialize)
-    }
-
-    override fun saveScopes(uid: String, scopes: List<CloudReconciliationScope>) {
-        val key = keyFor(uid)
-        if (scopes.isEmpty()) {
-            prefs.edit().remove(key).apply()
-        } else {
-            val copy = HashSet<String>(scopes.size)
-            scopes.forEach { copy.add(it.serialize()) }
-            prefs.edit().putStringSet(key, copy).apply()
+private fun syncDirectoryBestEffort(directory: File) {
+    runCatching {
+        val fd = Os.open(directory.path, OsConstants.O_RDONLY, 0)
+        try {
+            Os.fsync(fd)
+        } finally {
+            Os.close(fd)
         }
     }
+}
 
-    override fun clear(uid: String) {
-        prefs.edit().remove(keyFor(uid)).apply()
-    }
+private fun reconciliationStorageDir(context: Context): File =
+    File(context.applicationContext.noBackupFilesDir, RECONCILIATION_STORAGE_DIR)
 
-    private fun keyFor(uid: String): String = "$KEY_PREFIX$uid"
-
-    private companion object {
-        const val PREFS_NAME = "qelion_sync_reconciliation"
-        const val KEY_PREFIX = "pending_scopes_"
-    }
+/**
+ * Creates the production per-UID durable [PendingReconciliationStore] backed by atomic `fsync()`
+ * files in `noBackupFilesDir`, transparently migrating any legacy `SharedPreferences` entries
+ * (saved by previous versions) and clearing the legacy key synchronously via `.commit()` only
+ * after the atomic file is durably written.
+ *
+ * Never uses `SharedPreferences.Editor.apply()` and never stores plaintext conversation content.
+ */
+private fun createAndroidDurableReconciliationStore(
+    context: Context,
+    directory: File
+): PendingReconciliationStore {
+    val appContext = context.applicationContext
+    val primary = AtomicFilePendingReconciliationStore(
+        directory = directory,
+        syncDirectory = ::syncDirectoryBestEffort
+    )
+    return MigratingPendingReconciliationStore(
+        primary = primary,
+        loadLegacyScopes = { uid ->
+            val prefs = appContext.getSharedPreferences(
+                LEGACY_RECONCILIATION_PREFS,
+                Context.MODE_PRIVATE
+            )
+            prefs.getStringSet("$LEGACY_RECONCILIATION_KEY_PREFIX$uid", null)
+                ?.mapNotNull(CloudReconciliationScope::deserialize)
+                .orEmpty()
+        },
+        clearLegacyScopes = { uid ->
+            val prefs = appContext.getSharedPreferences(
+                LEGACY_RECONCILIATION_PREFS,
+                Context.MODE_PRIVATE
+            )
+            val key = "$LEGACY_RECONCILIATION_KEY_PREFIX$uid"
+            if (prefs.contains(key)) {
+                prefs.edit().remove(key).commit()
+            }
+        }
+    )
 }
 
 /**
@@ -288,8 +313,14 @@ internal class SharedPrefsPendingReconciliationStore(
 object LocalMigrationCoordinator {
     private val VALID_DOC_ID_REGEX = Regex("^[a-zA-Z0-9_\\-]{1,128}$")
 
+    /**
+     * Validates Firestore document ID constraints: non-empty ASCII alphanumeric/`_`/`-` up to 128
+     * chars, excluding reserved `.` / `..` (blocked by regex) and Firestore-reserved `__.*__`.
+     */
     fun isValidFirestoreId(id: String?): Boolean =
-        id != null && VALID_DOC_ID_REGEX.matches(id)
+        id != null &&
+            VALID_DOC_ID_REGEX.matches(id) &&
+            !(id.length >= 4 && id.startsWith("__") && id.endsWith("__"))
 
     suspend fun <C, M, F> migrateAndClearOnSuccess(
         conversations: List<C>,
@@ -317,7 +348,9 @@ class FirestoreConversationRepository(
     private val db: FirebaseFirestore,
     private val userId: String,
     private val auth: FirebaseAuth = Firebase.auth,
-    private val reconciliationStore: PendingReconciliationStore? = null
+    private val reconciliationStore: PendingReconciliationStore? = null,
+    private val migrationIdMapStore: MigrationIdMapStore? = null,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) : ConversationRepository, CloudSyncCapable {
 
     constructor(context: Context, userId: String) : this(
@@ -325,7 +358,14 @@ class FirestoreConversationRepository(
             context.applicationContext.getString(R.string.firestore_database_id)
         ),
         userId = userId,
-        reconciliationStore = SharedPrefsPendingReconciliationStore(context)
+        reconciliationStore = createAndroidDurableReconciliationStore(
+            context = context,
+            directory = reconciliationStorageDir(context)
+        ),
+        migrationIdMapStore = AtomicFileMigrationIdMapStore(
+            directory = reconciliationStorageDir(context),
+            syncDirectory = ::syncDirectoryBestEffort
+        )
     )
 
     companion object {
@@ -346,6 +386,7 @@ class FirestoreConversationRepository(
         )
     }
 
+    private val ioExecutor: Executor = ioDispatcher.asExecutor()
     private val syncTracker = CloudSyncStateTracker(
         initialStatus = CloudSyncStatus.SYNCING,
         initialSessionId = userId
@@ -355,6 +396,7 @@ class FirestoreConversationRepository(
     override val pendingReconciliationVersion: StateFlow<Long> = syncTracker.pendingReconciliationVersion
 
     private val journal = PendingReconciliationJournal(syncTracker, reconciliationStore)
+    private val migrationIdResolver = StableMigrationIdResolver(userId, migrationIdMapStore)
     private val reconciliationMutex = Mutex()
     private val recheckPendingAfterPass = AtomicBoolean(false)
 
@@ -366,19 +408,39 @@ class FirestoreConversationRepository(
         _serverConfirmedConversationIds.asStateFlow()
 
     init {
-        journal.restoreForSession(userId)
+        if (reconciliationStore != null) {
+            // Load persisted entries off the main thread; beginPreventiveWrite/recordInFlightToken
+            // also invoke ensureRestoredLocked under the same monitor so no write can overwrite
+            // unrestored entries if it arrives before this background task executes.
+            ioExecutor.execute {
+                runCatching { journal.ensureRestoredForSession(userId) }
+            }
+        }
     }
 
-    private fun recordInFlightServerScope(token: CloudSyncStateTracker.WriteToken) {
-        journal.recordInFlightToken(token)
+    private suspend fun recordInFlightServerScope(token: CloudSyncStateTracker.WriteToken) {
+        withContext(ioDispatcher) {
+            journal.recordInFlightToken(token)
+        }
     }
 
-    private fun settleInFlightServerScope(
+    private suspend fun settleInFlightServerScope(
         token: CloudSyncStateTracker.WriteToken,
         outcome: WriteOutcome,
         sessionStillActive: Boolean
     ) {
-        journal.settleTrackedServerToken(token, outcome, sessionStillActive)
+        if (currentCoroutineContext().isActive) {
+            withContext(ioDispatcher) {
+                runCatching { journal.settleTrackedServerToken(token, outcome, sessionStillActive) }
+            }
+        } else {
+            // When the caller coroutine is already cancelled, the scope is ALREADY durably fsync'd
+            // on disk from recordInFlightServerScope; schedule local cleanup on the IO executor
+            // without blocking the calling thread or invoking NonCancellable network work.
+            ioExecutor.execute {
+                runCatching { journal.settleTrackedServerToken(token, outcome, sessionStillActive) }
+            }
+        }
     }
 
     private fun isActiveSession(uid: String = userId): Boolean =
@@ -392,59 +454,80 @@ class FirestoreConversationRepository(
     }
 
     /**
-     * Preventively registers the [CloudSyncStateTracker.WriteToken] AND persists its
-     * [CloudReconciliationScope] **strictly BEFORE** calling [submitWrite] to dispatch the
-     * mutation to Firebase.
+     * Preventively registers the [CloudSyncStateTracker.WriteToken] AND durably persists its
+     * [CloudReconciliationScope] on [ioDispatcher] (`fsync` + atomic rename) **strictly BEFORE**
+     * calling [submitWrite] to dispatch the mutation to Firebase.
      *
-     * Attaches asynchronous success/failure/cancellation listeners without `.await()`, so offline
-     * writes complete immediately against the local cache and never block the UI composer:
+     * Attaches asynchronous success/failure/cancellation listeners on [ioExecutor] (never blocking
+     * the main thread) without `.await()`, so offline writes return immediately against the local
+     * cache and never block the UI composer:
      * - On server-confirmed success: updates tracker & supersedes same-resource entries FIRST,
-     *   then removes ONLY this token's preventive record.
+     *   then removes ONLY this token's preventive record on disk.
      * - On cancellation: converts into a [ReconciliationRequirement] and keeps persisted once.
      * - On uncertain timeout/network failure: registers a [ReconciliationOrigin.TIMED_OUT]
      *   requirement and retains persistence so a later `Source.SERVER` pass verifies real state.
      * - On definitive rejection (`PERMISSION_DENIED`, `INVALID_ARGUMENT`, etc.): records write
      *   failure (`ERROR`) and removes ONLY this token's in-flight entry.
      */
-    private fun enqueueWriteTask(
+    private suspend fun enqueueWriteTask(
         uid: String,
         operationType: OperationType,
         path: String,
         scope: CloudReconciliationScope,
         submitWrite: () -> Task<*>
     ) {
-        val token = journal.beginPreventiveWrite(uid, scope)
+        val token = withContext(ioDispatcher) {
+            journal.beginPreventiveWrite(uid, scope)
+        }
         val task = try {
             submitWrite()
         } catch (e: CancellationException) {
-            journal.completeCancelled(token, isActiveSession(uid))
+            val active = isActiveSession(uid)
+            if (currentCoroutineContext().isActive) {
+                withContext(ioDispatcher) {
+                    runCatching { journal.completeCancelled(token, active) }
+                }
+            } else {
+                ioExecutor.execute {
+                    runCatching { journal.completeCancelled(token, active) }
+                }
+            }
             throw e
         } catch (e: Throwable) {
-            journal.completeDefinitiveFailure(token, isActiveSession(uid))
+            val active = isActiveSession(uid)
+            if (currentCoroutineContext().isActive) {
+                withContext(ioDispatcher) {
+                    runCatching { journal.completeDefinitiveFailure(token, active) }
+                }
+            } else {
+                ioExecutor.execute {
+                    runCatching { journal.completeDefinitiveFailure(token, active) }
+                }
+            }
             throw e
         }
 
-        task.addOnSuccessListener {
-            journal.completeSuccess(token, isActiveSession(uid))
+        task.addOnSuccessListener(ioExecutor) {
+            runCatching { journal.completeSuccess(token, isActiveSession(uid)) }
         }
-        task.addOnFailureListener { error ->
+        task.addOnFailureListener(ioExecutor) { error ->
             val active = isActiveSession(uid)
             if (active) {
                 handleFirestoreError(error, operationType, path)
                 if (PendingReconciliationJournal.isUncertainWriteFailure(error)) {
-                    journal.completeTimedOut(token, isSessionActive = true)
+                    runCatching { journal.completeTimedOut(token, isSessionActive = true) }
                 } else {
-                    journal.completeDefinitiveFailure(token, isSessionActive = true)
+                    runCatching { journal.completeDefinitiveFailure(token, isSessionActive = true) }
                 }
                 _asyncWriteErrors.tryEmit(FirestoreAsyncWriteError(operationType, error))
             } else if (PendingReconciliationJournal.isUncertainWriteFailure(error)) {
-                journal.completeTimedOut(token, isSessionActive = false)
+                runCatching { journal.completeTimedOut(token, isSessionActive = false) }
             } else {
-                journal.completeDefinitiveFailure(token, isSessionActive = false)
+                runCatching { journal.completeDefinitiveFailure(token, isSessionActive = false) }
             }
         }
-        task.addOnCanceledListener {
-            journal.completeCancelled(token, isActiveSession(uid))
+        task.addOnCanceledListener(ioExecutor) {
+            runCatching { journal.completeCancelled(token, isActiveSession(uid)) }
         }
     }
 
@@ -1047,6 +1130,9 @@ class FirestoreConversationRepository(
         }
     )
 
+    private fun resolverFor(uid: String): StableMigrationIdResolver =
+        if (uid == userId) migrationIdResolver else StableMigrationIdResolver(uid, migrationIdMapStore)
+
     private suspend fun migrateLocalRoomRecords(
         uid: String,
         localDatabase: QelionDatabase,
@@ -1054,14 +1140,26 @@ class FirestoreConversationRepository(
     ) {
         val convDao = localDatabase.conversationDao()
         val factDao = localDatabase.memoryFactDao()
+        val idResolver = resolverFor(uid)
 
-        val localConversations = withContext(Dispatchers.IO) {
+        val localConversations = withContext(ioDispatcher) {
             convDao.getConversationsSnapshot()
         }
-        val localFacts = withContext(Dispatchers.IO) {
+        val localFacts = withContext(ioDispatcher) {
             factDao.getMemoryFactsSnapshot()
         }
             .filter { it.factKey.trim().isNotEmpty() && it.factValue.trim().isNotEmpty() }
+
+        // Durably allocate & fsync stable Firestore document IDs for any invalid local
+        // conversation/fact IDs BEFORE issuing any Firestore batch write. Original Room keys
+        // remain completely untouched.
+        withContext(ioDispatcher) {
+            idResolver.prepareMappings(
+                conversationIds = localConversations.map { it.id },
+                messageIds = emptyList(),
+                factIds = localFacts.map { it.id }
+            )
+        }
 
         PaginatedCloudMigrationRunner.migrateWithoutNPlusOne(
             conversations = localConversations,
@@ -1070,13 +1168,13 @@ class FirestoreConversationRepository(
             opTimeoutMs = SERVER_OP_TIMEOUT_MS,
             batchTimeoutMs = SERVER_BATCH_TIMEOUT_MS,
             targetConversationIdOf = { conv ->
-                if (LocalMigrationCoordinator.isValidFirestoreId(conv.id)) conv.id else UUID.randomUUID().toString()
+                idResolver.resolveOrAllocate(MigrationEntityKind.CONVERSATION, conv.id)
             },
             targetMessageIdOf = { msg ->
-                if (LocalMigrationCoordinator.isValidFirestoreId(msg.id)) msg.id else UUID.randomUUID().toString()
+                idResolver.resolveOrAllocate(MigrationEntityKind.MESSAGE, msg.id)
             },
             targetFactIdOf = { fact ->
-                if (LocalMigrationCoordinator.isValidFirestoreId(fact.id)) fact.id else UUID.randomUUID().toString()
+                idResolver.resolveOrAllocate(MigrationEntityKind.MEMORY_FACT, fact.id)
             },
             fetchExistingConversationIds = {
                 collectServerDocumentIds(conversationsCol(uid), pageSize = MESSAGE_PAGE_SIZE)
@@ -1088,8 +1186,16 @@ class FirestoreConversationRepository(
                 collectServerDocumentIds(memoryFactsCol(uid), pageSize = FACT_PAGE_SIZE)
             },
             loadLocalMessages = { conv ->
-                withContext(Dispatchers.IO) {
-                    convDao.getMessagesSnapshot(conv.id)
+                withContext(ioDispatcher) {
+                    val messages = convDao.getMessagesSnapshot(conv.id)
+                    // Persist mapped IDs for this conversation's invalid message keys durably
+                    // in one atomic fsync strictly BEFORE writeMessageBatch executes.
+                    idResolver.prepareMappings(
+                        conversationIds = emptyList(),
+                        messageIds = messages.map { it.id },
+                        factIds = emptyList()
+                    )
+                    messages
                 }
             },
             writeConversationBatch = { chunk ->
@@ -1140,8 +1246,13 @@ class FirestoreConversationRepository(
                 for ((targetFactId, fact) in chunk) {
                     val cleanKey = fact.factKey.trim().take(200)
                     val cleanValue = fact.factValue.trim().take(4000)
-                    val validSource = fact.sourceConversationId?.trim()?.takeIf {
-                        LocalMigrationCoordinator.isValidFirestoreId(it)
+                    val validSource = fact.sourceConversationId?.let { raw ->
+                        when {
+                            raw.isEmpty() -> null
+                            LocalMigrationCoordinator.isValidFirestoreId(raw) -> raw
+                            else -> idResolver.lookupExisting(MigrationEntityKind.CONVERSATION, raw)
+                                ?: raw.trim().takeIf { LocalMigrationCoordinator.isValidFirestoreId(it) }
+                        }
                     }
                     val factMap = buildMap<String, Any?> {
                         put("userId", uid)
@@ -1160,8 +1271,9 @@ class FirestoreConversationRepository(
                 if (clearLocalOnComplete) {
                     currentCoroutineContext().ensureActive()
                     requireActiveUid()
-                    withContext(Dispatchers.IO) {
+                    withContext(ioDispatcher) {
                         localDatabase.clearAllTables()
+                        runCatching { idResolver.clear() }
                     }
                 }
             }
@@ -1348,6 +1460,9 @@ class FirestoreConversationRepository(
                     break
                 }
                 recheckPendingAfterPass.set(false)
+                withContext(ioDispatcher) {
+                    runCatching { journal.ensureRestoredForSession(expectedUid) }
+                }
                 val versionBefore = syncTracker.pendingReconciliationVersion.value
                 val requirements = syncTracker.pendingReconciliationRequirements
                 if (requirements.isEmpty()) {
@@ -1371,7 +1486,11 @@ class FirestoreConversationRepository(
                         tracker = syncTracker,
                         requirement = requirement,
                         isSessionActive = { isActiveSession(expectedUid) },
-                        onReconciled = { journal.syncAfterReconciled(expectedUid) },
+                        onReconciled = {
+                            withContext(ioDispatcher) {
+                                runCatching { journal.syncAfterReconciled(expectedUid) }
+                            }
+                        },
                         verifier = { req ->
                             verifyScopeOnServer(expectedUid, req.scope, localDatabase, appPreferences)
                         }
@@ -1498,23 +1617,25 @@ class FirestoreConversationRepository(
             } else {
                 val convDao = localDatabase.conversationDao()
                 val factDao = localDatabase.memoryFactDao()
+                val idResolver = resolverFor(uid)
+                withContext(ioDispatcher) { idResolver.ensureLoaded() }
                 CloudOperationReconciler.reconcileLocalToCloudMigration(
                     profileExistsOnServer = {
                         userDocRef(uid).get(Source.SERVER).await().exists()
                     },
                     loadLocalConversations = {
-                        withContext(Dispatchers.IO) { convDao.getConversationsSnapshot() }
+                        withContext(ioDispatcher) { convDao.getConversationsSnapshot() }
                     },
                     loadLocalMessages = { conv ->
-                        withContext(Dispatchers.IO) { convDao.getMessagesSnapshot(conv.id) }
+                        withContext(ioDispatcher) { convDao.getMessagesSnapshot(conv.id) }
                     },
                     loadLocalFacts = {
-                        withContext(Dispatchers.IO) { factDao.getMemoryFactsSnapshot() }
+                        withContext(ioDispatcher) { factDao.getMemoryFactsSnapshot() }
                             .filter { it.factKey.trim().isNotEmpty() && it.factValue.trim().isNotEmpty() }
                     },
-                    conversationIdOf = { it.id },
-                    messageIdOf = { it.id },
-                    factIdOf = { it.id },
+                    conversationIdOf = { idResolver.lookupOrOriginal(MigrationEntityKind.CONVERSATION, it.id) },
+                    messageIdOf = { idResolver.lookupOrOriginal(MigrationEntityKind.MESSAGE, it.id) },
+                    factIdOf = { idResolver.lookupOrOriginal(MigrationEntityKind.MEMORY_FACT, it.id) },
                     fetchServerConversationIds = {
                         collectServerDocumentIds(conversationsCol(uid), pageSize = MESSAGE_PAGE_SIZE)
                     },
@@ -1549,17 +1670,21 @@ class FirestoreConversationRepository(
                             }
                         }
                         // Upload ONLY missing records without clearing Room yet;
-                        // reconcileLocalToCloudMigration re-verifies every ID on Source.SERVER first.
+                        // reconcileLocalToCloudMigration re-verifies every mapped ID on Source.SERVER first.
                         migrateLocalRoomRecords(
                             uid = activeUid,
                             localDatabase = localDatabase,
                             clearLocalOnComplete = false
                         )
                     },
+                    canResumeUnmappedIds = migrationIdMapStore != null,
                     clearLocalStorage = {
                         currentCoroutineContext().ensureActive()
                         requireActiveUid()
-                        withContext(Dispatchers.IO) { localDatabase.clearAllTables() }
+                        withContext(ioDispatcher) {
+                            localDatabase.clearAllTables()
+                            runCatching { idResolver.clear() }
+                        }
                     },
                     timeoutMs = SERVER_OP_TIMEOUT_MS,
                     isSessionActive = { isActiveSession(uid) }
