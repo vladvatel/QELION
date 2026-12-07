@@ -1,6 +1,7 @@
 package com.example.data.repository
 
 import android.content.Context
+import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
 import androidx.annotation.Keep
@@ -58,6 +59,9 @@ import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicBoolean
@@ -262,6 +266,174 @@ private fun syncDirectoryBestEffort(directory: File) {
     }
 }
 
+/**
+ * Native Android POSIX (API 21+) [DurableFileSystem] backed by `android.system.Os` syscalls so
+ * `ENOENT` (confirmed absent), `EACCES`/`EPERM` (inaccessible), and other `errno` values (`EIO`,
+ * `ENOTDIR`, `ELOOP`, `ENOSPC`) are distinguished directly from kernel results without relying on
+ * `java.io.File.exists()`.
+ */
+private object AndroidPosixDurableFileSystem : DurableFileSystem {
+    private const val PRIVATE_FILE_MODE = 0x180 // 0600 (owner read/write only)
+
+    override fun probe(file: File): FileProbeResult = try {
+        val st = Os.lstat(file.path)
+        if (OsConstants.S_ISLNK(st.st_mode)) {
+            try {
+                classifyMode(Os.stat(file.path).st_mode)
+            } catch (e: ErrnoException) {
+                mapErrno(file, e, brokenLinkOnEnoent = true)
+            }
+        } else {
+            classifyMode(st.st_mode)
+        }
+    } catch (e: ErrnoException) {
+        mapErrno(file, e, brokenLinkOnEnoent = false)
+    } catch (e: SecurityException) {
+        FileProbeResult.Inaccessible(e)
+    }
+
+    override fun readBytes(file: File): ByteArray {
+        val fd = try {
+            Os.open(file.path, OsConstants.O_RDONLY, 0)
+        } catch (e: ErrnoException) {
+            throw toPersistenceException("reading", file, e)
+        } catch (e: SecurityException) {
+            throw SyncPersistenceAccessException("Access denied reading ${file.name}", e)
+        }
+        return try {
+            FileInputStream(fd).readBytes()
+        } catch (e: IOException) {
+            throw SyncPersistenceReadException("I/O error reading ${file.name}", e)
+        } finally {
+            runCatching { Os.close(fd) }
+        }
+    }
+
+    override fun writeBytesSynced(file: File, bytes: ByteArray) {
+        val fd = try {
+            Os.open(
+                file.path,
+                OsConstants.O_WRONLY or OsConstants.O_CREAT or OsConstants.O_TRUNC,
+                PRIVATE_FILE_MODE
+            )
+        } catch (e: ErrnoException) {
+            throw toPersistenceException("writing", file, e)
+        } catch (e: SecurityException) {
+            throw SyncPersistenceAccessException("Access denied writing ${file.name}", e)
+        }
+        var succeeded = false
+        try {
+            val fos = FileOutputStream(fd)
+            fos.write(bytes)
+            fos.flush()
+            Os.fsync(fd)
+            succeeded = true
+        } catch (e: ErrnoException) {
+            throw toPersistenceException("syncing", file, e)
+        } catch (e: IOException) {
+            throw e
+        } catch (t: Throwable) {
+            throw IOException("Failed to durably write temp file: ${file.name}", t)
+        } finally {
+            runCatching { Os.close(fd) }
+            if (!succeeded) {
+                runCatching { Os.remove(file.path) }
+            }
+        }
+    }
+
+    override fun createDirectories(directory: File) {
+        try {
+            directory.mkdirs()
+        } catch (e: SecurityException) {
+            throw SyncPersistenceAccessException(
+                "Access denied creating durable sync directory: ${directory.name}",
+                e
+            )
+        }
+        when (val after = probe(directory)) {
+            FileProbeResult.Directory -> return
+            is FileProbeResult.Inaccessible -> throw SyncPersistenceAccessException(
+                "Durable sync directory is inaccessible: ${directory.name}",
+                after.cause
+            )
+            is FileProbeResult.IoError -> throw SyncPersistenceReadException(
+                "Could not verify durable sync directory: ${directory.name}",
+                after.cause
+            )
+            FileProbeResult.RegularFile,
+            FileProbeResult.OtherNonRegular -> throw SyncPersistenceReadException(
+                "Durable sync path is not a directory: ${directory.name}"
+            )
+            FileProbeResult.ConfirmedAbsent -> throw SyncPersistenceReadException(
+                "Could not create durable sync directory: ${directory.name}"
+            )
+        }
+    }
+
+    override fun rename(source: File, target: File): Boolean = try {
+        Os.rename(source.path, target.path)
+        true
+    } catch (e: ErrnoException) {
+        when (e.errno) {
+            OsConstants.EACCES, OsConstants.EPERM -> throw SyncPersistenceAccessException(
+                "Access denied renaming ${source.name} to ${target.name} (errno=${e.errno})",
+                e
+            )
+            else -> throw IOException(
+                "Failed to atomically rename ${source.name} to ${target.name} (errno=${e.errno})",
+                e
+            )
+        }
+    } catch (e: SecurityException) {
+        throw SyncPersistenceAccessException(
+            "Access denied renaming ${source.name} to ${target.name}",
+            e
+        )
+    }
+
+    override fun delete(file: File): Boolean = try {
+        Os.remove(file.path)
+        true
+    } catch (e: ErrnoException) {
+        if (e.errno == OsConstants.ENOENT) {
+            false
+        } else {
+            throw toPersistenceException("deleting", file, e)
+        }
+    } catch (e: SecurityException) {
+        throw SyncPersistenceAccessException("Access denied deleting ${file.name}", e)
+    }
+
+    private fun classifyMode(mode: Int): FileProbeResult = when {
+        OsConstants.S_ISREG(mode) -> FileProbeResult.RegularFile
+        OsConstants.S_ISDIR(mode) -> FileProbeResult.Directory
+        else -> FileProbeResult.OtherNonRegular
+    }
+
+    private fun mapErrno(file: File, e: ErrnoException, brokenLinkOnEnoent: Boolean): FileProbeResult =
+        when (e.errno) {
+            OsConstants.ENOENT ->
+                if (brokenLinkOnEnoent) FileProbeResult.OtherNonRegular else FileProbeResult.ConfirmedAbsent
+            OsConstants.EACCES, OsConstants.EPERM -> FileProbeResult.Inaccessible(e)
+            else -> FileProbeResult.IoError(
+                IOException("stat failed for ${file.name} (errno=${e.errno})", e)
+            )
+        }
+
+    private fun toPersistenceException(op: String, file: File, e: ErrnoException): SyncPersistenceException =
+        when (e.errno) {
+            OsConstants.EACCES, OsConstants.EPERM -> SyncPersistenceAccessException(
+                "Access denied $op ${file.name} (errno=${e.errno})",
+                e
+            )
+            else -> SyncPersistenceReadException(
+                "I/O error $op ${file.name} (errno=${e.errno})",
+                e
+            )
+        }
+}
+
 private fun reconciliationStorageDir(context: Context): File =
     File(context.applicationContext.noBackupFilesDir, RECONCILIATION_STORAGE_DIR)
 
@@ -280,7 +452,8 @@ private fun createAndroidDurableReconciliationStore(
     val appContext = context.applicationContext
     val primary = AtomicFilePendingReconciliationStore(
         directory = directory,
-        syncDirectory = ::syncDirectoryBestEffort
+        syncDirectory = ::syncDirectoryBestEffort,
+        fileSystem = AndroidPosixDurableFileSystem
     )
     return MigratingPendingReconciliationStore(
         primary = primary,
@@ -372,7 +545,8 @@ class FirestoreConversationRepository(
         ),
         migrationIdMapStore = AtomicFileMigrationIdMapStore(
             directory = reconciliationStorageDir(context),
-            syncDirectory = ::syncDirectoryBestEffort
+            syncDirectory = ::syncDirectoryBestEffort,
+            fileSystem = AndroidPosixDurableFileSystem
         )
     )
 

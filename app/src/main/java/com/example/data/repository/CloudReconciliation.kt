@@ -805,10 +805,16 @@ class PendingReconciliationJournal(
         tracker.pendingReconciliationRequirements
             .filter { it.sessionId == uid }
             .forEach { combined.add(it.scope) }
-        if (combined.isEmpty()) {
-            backingStore.clear(uid)
-        } else {
-            backingStore.saveScopes(uid, combined.toList())
+        try {
+            if (combined.isEmpty()) {
+                backingStore.clear(uid)
+            } else {
+                backingStore.saveScopes(uid, combined.toList())
+            }
+        } catch (e: SyncPersistenceException) {
+            unreadableUids[uid] = e
+            tracker.onJournalReadFailure(uid)
+            throw e
         }
     }
 
