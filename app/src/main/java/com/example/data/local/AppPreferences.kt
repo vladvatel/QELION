@@ -20,6 +20,8 @@ interface AppPreferences {
     fun incrementAndGetRequestCount(): Int
     fun hasAskedNotificationPermission(): Boolean
     fun markNotificationPermissionAsked()
+    fun hasDeclinedNotificationPrompt(): Boolean = false
+    fun markNotificationPromptDeclined() {}
 }
 
 class SharedPrefsAppPreferences(context: Context) : AppPreferences {
@@ -76,6 +78,13 @@ class SharedPrefsAppPreferences(context: Context) : AppPreferences {
         prefs.edit().putBoolean(KEY_HAS_ASKED_NOTIFICATION_PERMISSION, true).apply()
     }
 
+    override fun hasDeclinedNotificationPrompt(): Boolean =
+        prefs.getBoolean(KEY_HAS_DECLINED_NOTIFICATION_PROMPT, false)
+
+    override fun markNotificationPromptDeclined() {
+        prefs.edit().putBoolean(KEY_HAS_DECLINED_NOTIFICATION_PROMPT, true).apply()
+    }
+
     private companion object {
         const val KEY_STARTUP_DESTINATION = "startup_destination"
         const val KEY_HAS_COMPLETED_STARTUP_CHOICE = "has_completed_startup_choice"
@@ -83,5 +92,6 @@ class SharedPrefsAppPreferences(context: Context) : AppPreferences {
         const val KEY_HAS_SEEN_AUTH_SCREEN = "has_seen_auth_screen"
         const val KEY_SENT_REQUESTS_COUNT = "sent_requests_count"
         const val KEY_HAS_ASKED_NOTIFICATION_PERMISSION = "has_asked_notification_permission"
+        const val KEY_HAS_DECLINED_NOTIFICATION_PROMPT = "has_declined_notification_prompt"
     }
 }

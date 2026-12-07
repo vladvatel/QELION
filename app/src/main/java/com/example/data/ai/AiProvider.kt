@@ -98,7 +98,8 @@ data class CascadeModelSpec(
 data class CascadeModelAttempt(
     val spec: CascadeModelSpec,
     val enableWebSearch: Boolean,
-    val onlyOnPriorQuotaFailure: Boolean = false
+    val onlyOnPriorQuotaFailure: Boolean = false,
+    val firstChunkTimeoutMs: Long = spec.firstChunkTimeoutMs
 )
 
 data class CascadeStreamCandidate(
@@ -529,83 +530,67 @@ class FirebaseGeminiAiProvider(
 
     companion object {
         private const val TAG = "QelionGeminiProvider"
-        const val TOTAL_FIRST_CHUNK_TIMEOUT_MS = 40_000L
+
+        /**
+         * Coherent global first-chunk budget across the verified 3-model cascade:
+         * - Primary attempts (search-enabled): 16s + 13s + 11s = 40s total.
+         * - Hard global cap: 50s (`<= 60s`), guaranteeing every model in [MODEL_CASCADE]
+         *   is reachable even if all preceding models exhaust their full individual timeout,
+         *   with a 10s buffer for coroutine overhead and fast quota retries without Search.
+         */
+        const val TOTAL_FIRST_CHUNK_TIMEOUT_MS = 50_000L
+        const val QUOTA_NO_SEARCH_RETRY_TIMEOUT_MS = 8_000L
         const val CHUNK_INACTIVITY_TIMEOUT_MS = 20_000L
         const val SUMMARY_TIMEOUT_MS = 20_000L
 
         /**
-         * Google Free Tier cascade ordered strictly from strongest reasoning to fastest/lightest.
+         * Verified stable, free-tier-eligible Firebase AI Logic (Google AI backend) cascade
+         * ordered strictly from strongest reasoning to fastest/lightest.
          *
-         * `supportsWebSearch` reflects official Firebase AI Logic / Gemini API Grounding with
-         * Google Search (`Tool.googleSearch()`) support:
-         * - Gemini 4 & Gemini 3.x Flash / Flash-Lite: supported (`true`).
-         * - Open-weights Gemma 4 (`gemma-4-*`): omitted from official Firebase AI Logic Google
-         *   Search grounding support list (`false`); kept for non-explicit requests.
+         * Removed models (verified against official Firebase AI Logic documentation):
+         * - `gemma-4-31b-it`, `gemma-4-26b-a4b-it`: open-weights models omitted from the
+         *   Firebase AI Logic client-side managed model catalog & lacking Search grounding.
+         * - `gemini-3-flash-preview`: older preview endpoint subject to deprecation/shutdown
+         *   (succeeded by stable `gemini-3.8-flash`).
+         * - `gemini-3.6-flash`: superseded/auto-routed to `gemini-3.8-flash` on Gemini Developer API.
+         * - `gemini-3.1-flash-lite`: superseded by stable `gemini-3.5-flash-lite`.
+         *
+         * Note on ThinkingLevel: `gemini-4-hydrogen` and `gemini-3.8-flash` MUST use
+         * `ThinkingLevel.LOW` (never `MINIMAL`, which returns HTTP 400).
          */
         val MODEL_CASCADE: List<CascadeModelSpec> = listOf(
             CascadeModelSpec(
                 apiModelId = "gemini-4-hydrogen",
                 officialName = "Gemini 4 Hydrogen",
                 thinkingLevel = ThinkingLevel.LOW,
-                firstChunkTimeoutMs = 18_000L,
+                firstChunkTimeoutMs = 16_000L,
                 supportsWebSearch = true
             ),
             CascadeModelSpec(
                 apiModelId = "gemini-3.8-flash",
                 officialName = "Gemini 3.8 Flash",
                 thinkingLevel = ThinkingLevel.LOW,
-                firstChunkTimeoutMs = 15_000L,
-                supportsWebSearch = true
-            ),
-            CascadeModelSpec(
-                apiModelId = "gemini-3.6-flash",
-                officialName = "Gemini 3.6 Flash",
-                thinkingLevel = ThinkingLevel.LOW,
-                firstChunkTimeoutMs = 15_000L,
-                supportsWebSearch = true
-            ),
-            CascadeModelSpec(
-                apiModelId = "gemini-3-flash-preview",
-                officialName = "Gemini 3 Flash",
-                thinkingLevel = ThinkingLevel.LOW,
-                firstChunkTimeoutMs = 15_000L,
+                firstChunkTimeoutMs = 13_000L,
                 supportsWebSearch = true
             ),
             CascadeModelSpec(
                 apiModelId = "gemini-3.5-flash-lite",
                 officialName = "Gemini 3.5 Flash-Lite",
                 thinkingLevel = ThinkingLevel.MINIMAL,
-                firstChunkTimeoutMs = 15_000L,
+                firstChunkTimeoutMs = 11_000L,
                 supportsWebSearch = true
-            ),
-            CascadeModelSpec(
-                apiModelId = "gemini-3.1-flash-lite",
-                officialName = "Gemini 3.1 Flash-Lite",
-                thinkingLevel = ThinkingLevel.MINIMAL,
-                firstChunkTimeoutMs = 15_000L,
-                supportsWebSearch = true
-            ),
-            CascadeModelSpec(
-                apiModelId = "gemma-4-31b-it",
-                officialName = "Gemma 4 31B",
-                thinkingLevel = null,
-                firstChunkTimeoutMs = 18_000L,
-                supportsWebSearch = false
-            ),
-            CascadeModelSpec(
-                apiModelId = "gemma-4-26b-a4b-it",
-                officialName = "Gemma 4 26B",
-                thinkingLevel = null,
-                firstChunkTimeoutMs = 15_000L,
-                supportsWebSearch = false
             )
         )
 
-        private val SUMMARY_MODEL_IDS = listOf(
+        val SUMMARY_MODEL_IDS: List<String> = listOf(
             "gemini-3.5-flash-lite",
-            "gemini-3.1-flash-lite",
-            "gemma-4-26b-a4b-it"
+            "gemini-3.8-flash"
         )
+
+        fun thinkingLevelForSummaryModel(modelId: String): ThinkingLevel {
+            return MODEL_CASCADE.firstOrNull { it.apiModelId == modelId }?.thinkingLevel
+                ?: ThinkingLevel.LOW
+        }
 
         /**
          * Returns `true` when at least one model in [MODEL_CASCADE] supports Google Search grounding.
@@ -616,8 +601,9 @@ class FirebaseGeminiAiProvider(
         /**
          * Selects eligible models in reasoning order:
          * - When [explicitWebSearch] is `true`, returns **exclusively** models with
-         *   `supportsWebSearch == true` so an explicit search query NEVER falls back to Gemma 4.
-         * - When [explicitWebSearch] is `false`, returns the full 8-model cascade.
+         *   `supportsWebSearch == true` so an explicit search query NEVER falls back to a
+         *   model without Google Search grounding.
+         * - When [explicitWebSearch] is `false`, returns the full verified cascade.
          */
         fun selectCandidatesForRequest(
             explicitWebSearch: Boolean,
@@ -637,8 +623,7 @@ class FirebaseGeminiAiProvider(
          * - For **normal** (non-explicit) requests: attaches `Tool.googleSearch()` to every
          *   `supportsWebSearch == true` model so the model itself decides whether to search,
          *   and appends a conditional retry **without** `Tool.googleSearch()` executed only if
-         *   that model's search-enabled call fails due to quota. Non-search models (Gemma 4) run
-         *   without the tool at the end of the cascade.
+         *   that model's search-enabled call fails due to quota.
          */
         fun buildExecutionPlan(
             explicitWebSearch: Boolean,
@@ -652,7 +637,8 @@ class FirebaseGeminiAiProvider(
                             CascadeModelAttempt(
                                 spec = spec,
                                 enableWebSearch = true,
-                                onlyOnPriorQuotaFailure = false
+                                onlyOnPriorQuotaFailure = false,
+                                firstChunkTimeoutMs = spec.firstChunkTimeoutMs
                             )
                         )
                         if (!explicitWebSearch) {
@@ -660,7 +646,8 @@ class FirebaseGeminiAiProvider(
                                 CascadeModelAttempt(
                                     spec = spec,
                                     enableWebSearch = false,
-                                    onlyOnPriorQuotaFailure = true
+                                    onlyOnPriorQuotaFailure = true,
+                                    firstChunkTimeoutMs = minOf(spec.firstChunkTimeoutMs, QUOTA_NO_SEARCH_RETRY_TIMEOUT_MS)
                                 )
                             )
                         }
@@ -669,7 +656,8 @@ class FirebaseGeminiAiProvider(
                             CascadeModelAttempt(
                                 spec = spec,
                                 enableWebSearch = false,
-                                onlyOnPriorQuotaFailure = false
+                                onlyOnPriorQuotaFailure = false,
+                                firstChunkTimeoutMs = spec.firstChunkTimeoutMs
                             )
                         )
                     }
@@ -838,14 +826,10 @@ class FirebaseGeminiAiProvider(
 
     private fun getSummaryModel(modelId: String): GenerativeModel {
         return summaryModelCache.getOrPut(modelId) {
-            val isGemma = modelId.startsWith("gemma-")
-            val config = if (isGemma) {
-                null
-            } else {
-                generationConfig {
-                    thinkingConfig = thinkingConfig {
-                        thinkingLevel = ThinkingLevel.MINIMAL
-                    }
+            val resolvedThinkingLevel = thinkingLevelForSummaryModel(modelId)
+            val config = generationConfig {
+                thinkingConfig = thinkingConfig {
+                    thinkingLevel = resolvedThinkingLevel
                 }
             }
             Firebase.ai.generativeModel(
@@ -888,7 +872,7 @@ class FirebaseGeminiAiProvider(
         val candidates = plan.map { attempt ->
             CascadeChunkCandidate(
                 modelId = attempt.spec.apiModelId,
-                firstChunkTimeoutMs = attempt.spec.firstChunkTimeoutMs,
+                firstChunkTimeoutMs = attempt.firstChunkTimeoutMs,
                 enableWebSearch = attempt.enableWebSearch,
                 onlyOnPriorQuotaFailure = attempt.onlyOnPriorQuotaFailure,
                 stream = {

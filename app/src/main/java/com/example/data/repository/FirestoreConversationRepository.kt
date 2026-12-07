@@ -21,10 +21,12 @@ import com.google.firebase.auth.auth
 import com.google.firebase.firestore.DocumentId
 import com.google.firebase.firestore.DocumentReference
 import com.google.firebase.firestore.DocumentSnapshot
+import com.google.firebase.firestore.FieldPath
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.IgnoreExtraProperties
+import com.google.firebase.firestore.MetadataChanges
 import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.QuerySnapshot
 import com.google.firebase.firestore.ServerTimestamp
@@ -183,9 +185,20 @@ object FirestoreReadFallback {
     }
 }
 
+private val EMPTY_SERVER_CONFIRMED_IDS: StateFlow<Set<String>?> = MutableStateFlow(null)
+
 interface CloudSyncCapable {
     val syncStatus: StateFlow<CloudSyncStatus>
     val asyncWriteErrors: SharedFlow<FirestoreAsyncWriteError>
+
+    /**
+     * Emits the authoritative set of conversation IDs ONLY when a Firestore snapshot is confirmed
+     * by the server (`!metadata.isFromCache && !metadata.hasPendingWrites()`). Remains `null`
+     * until the first authoritative server snapshot arrives.
+     */
+    val serverConfirmedConversationIds: StateFlow<Set<String>?>
+        get() = EMPTY_SERVER_CONFIRMED_IDS
+
     suspend fun initializeAndMigrateFromLocal(
         user: FirebaseUser,
         appPreferences: AppPreferences,
@@ -245,15 +258,25 @@ class FirestoreConversationRepository(
 
     companion object {
         private const val READ_SERVER_TIMEOUT_MS = 4_000L
-        private const val MIGRATION_SERVER_TIMEOUT_MS = 20_000L
-        private const val DELETE_CLOUD_SERVER_TIMEOUT_MS = 25_000L
+        private const val SERVER_OP_TIMEOUT_MS = 15_000L
+        private const val SERVER_BATCH_TIMEOUT_MS = 20_000L
+        private const val MESSAGE_PAGE_SIZE = 400
+        private const val CONVERSATION_PAGE_SIZE = 100
+        private const val FACT_PAGE_SIZE = 400
     }
 
-    private val _syncStatus = MutableStateFlow(CloudSyncStatus.SYNCING)
-    override val syncStatus: StateFlow<CloudSyncStatus> = _syncStatus.asStateFlow()
+    private val syncTracker = CloudSyncStateTracker(initialStatus = CloudSyncStatus.SYNCING)
+    override val syncStatus: StateFlow<CloudSyncStatus> = syncTracker.status
 
     private val _asyncWriteErrors = MutableSharedFlow<FirestoreAsyncWriteError>(extraBufferCapacity = 16)
     override val asyncWriteErrors: SharedFlow<FirestoreAsyncWriteError> = _asyncWriteErrors.asSharedFlow()
+
+    private val _serverConfirmedConversationIds = MutableStateFlow<Set<String>?>(null)
+    override val serverConfirmedConversationIds: StateFlow<Set<String>?> =
+        _serverConfirmedConversationIds.asStateFlow()
+
+    private fun isActiveSession(uid: String = userId): Boolean =
+        auth.currentUser?.uid == uid && uid == userId
 
     private fun requireActiveUid(): String {
         val current = auth.currentUser?.uid
@@ -266,6 +289,10 @@ class FirestoreConversationRepository(
      * Attaches asynchronous success/failure listeners to a regular Firestore write task
      * without calling `.await()`, so offline writes complete immediately against the local
      * Firestore cache and never block the UI or message composer.
+     *
+     * Each enqueued write receives a single-use [CloudSyncStateTracker.WriteToken] so
+     * [CloudSyncStatus.SYNCED] is NEVER reported while other writes remain pending or when
+     * snapshot metadata still shows cache / pending writes.
      */
     private fun enqueueWriteTask(
         uid: String,
@@ -273,16 +300,22 @@ class FirestoreConversationRepository(
         operationType: OperationType,
         path: String
     ) {
+        val token = syncTracker.beginWrite()
         task.addOnSuccessListener {
-            if (auth.currentUser?.uid == uid) {
-                _syncStatus.value = CloudSyncStatus.SYNCED
+            if (isActiveSession(uid)) {
+                syncTracker.onWriteSuccess(token)
             }
         }
         task.addOnFailureListener { error ->
-            if (auth.currentUser?.uid == uid) {
+            if (isActiveSession(uid)) {
                 handleFirestoreError(error, operationType, path)
-                _syncStatus.value = CloudSyncStatus.ERROR
+                syncTracker.onWriteFailure(token)
                 _asyncWriteErrors.tryEmit(FirestoreAsyncWriteError(operationType, error))
+            }
+        }
+        task.addOnCanceledListener {
+            if (isActiveSession(uid)) {
+                syncTracker.onWriteFailure(token)
             }
         }
     }
@@ -317,22 +350,31 @@ class FirestoreConversationRepository(
         emitAll(
             conversationsCol(uid)
                 .orderBy("clientUpdatedAt", Query.Direction.DESCENDING)
-                .snapshots()
+                .snapshots(MetadataChanges.INCLUDE)
                 .map { snapshot ->
-                    _syncStatus.value = CloudSyncStatus.SYNCED
+                    if (isActiveSession(uid)) {
+                        val isFromCache = snapshot.metadata.isFromCache
+                        val hasPendingWrites = snapshot.metadata.hasPendingWrites()
+                        syncTracker.onSnapshotMetadata(
+                            isFromCache = isFromCache,
+                            hasPendingWrites = hasPendingWrites
+                        )
+                        if (!isFromCache && !hasPendingWrites) {
+                            _serverConfirmedConversationIds.value =
+                                snapshot.documents.mapTo(HashSet(snapshot.size())) { it.id }
+                        }
+                    }
                     snapshot.toObjects(
                         CloudConversationDto::class.java,
                         DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
                     ).map { it.toDomain() }
                 }
                 .catch { error ->
-                    val firestoreError = generateSequence(error) { it.cause }
-                        .filterIsInstance<FirebaseFirestoreException>()
-                        .firstOrNull()
+                    val firestoreError = FirestoreStreamRetryPolicy.extractFirestoreException(error)
                     if (firestoreError == null && error is CancellationException) throw error
-                    if (auth.currentUser?.uid == uid) {
+                    if (isActiveSession(uid)) {
                         handleFirestoreError(firestoreError ?: error, OperationType.LIST, path)
-                        _syncStatus.value = CloudSyncStatus.ERROR
+                        syncTracker.onStreamError()
                     }
                     throw error
                 }
@@ -345,21 +387,22 @@ class FirestoreConversationRepository(
         emitAll(
             messagesCol(uid, conversationId)
                 .orderBy("clientCreatedAt", Query.Direction.ASCENDING)
-                .snapshots()
+                .orderBy(FieldPath.documentId(), Query.Direction.ASCENDING)
+                .snapshots(MetadataChanges.INCLUDE)
                 .map { snapshot ->
                     snapshot.toObjects(
                         CloudMessageDto::class.java,
                         DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-                    ).map { it.toDomain() }
+                    )
+                        .map { it.toDomain() }
+                        .sortedWith(MESSAGE_DETERMINISTIC_COMPARATOR)
                 }
                 .catch { error ->
-                    val firestoreError = generateSequence(error) { it.cause }
-                        .filterIsInstance<FirebaseFirestoreException>()
-                        .firstOrNull()
+                    val firestoreError = FirestoreStreamRetryPolicy.extractFirestoreException(error)
                     if (firestoreError == null && error is CancellationException) throw error
-                    if (auth.currentUser?.uid == uid) {
+                    if (isActiveSession(uid)) {
                         handleFirestoreError(firestoreError ?: error, OperationType.LIST, path)
-                        _syncStatus.value = CloudSyncStatus.ERROR
+                        syncTracker.onStreamError()
                     }
                     throw error
                 }
@@ -372,7 +415,7 @@ class FirestoreConversationRepository(
         emitAll(
             memoryFactsCol(uid)
                 .orderBy("clientUpdatedAt", Query.Direction.DESCENDING)
-                .snapshots()
+                .snapshots(MetadataChanges.INCLUDE)
                 .map { snapshot ->
                     snapshot.toObjects(
                         CloudMemoryFactDto::class.java,
@@ -380,13 +423,11 @@ class FirestoreConversationRepository(
                     ).map { it.toDomain() }
                 }
                 .catch { error ->
-                    val firestoreError = generateSequence(error) { it.cause }
-                        .filterIsInstance<FirebaseFirestoreException>()
-                        .firstOrNull()
+                    val firestoreError = FirestoreStreamRetryPolicy.extractFirestoreException(error)
                     if (firestoreError == null && error is CancellationException) throw error
-                    if (auth.currentUser?.uid == uid) {
+                    if (isActiveSession(uid)) {
                         handleFirestoreError(firestoreError ?: error, OperationType.LIST, path)
-                        _syncStatus.value = CloudSyncStatus.ERROR
+                        syncTracker.onStreamError()
                     }
                     throw error
                 }
@@ -408,6 +449,8 @@ class FirestoreConversationRepository(
                 "createdAt" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp()
             )
+            // Firestore SDK dispatches mutations on the same instance in strict FIFO order,
+            // ensuring the parent conversation exists when a subsequent saveMessage() batch runs.
             val writeTask = conversationsCol(uid).document(convId).set(payload)
             enqueueWriteTask(uid, writeTask, OperationType.CREATE, path)
             Result.success(
@@ -422,7 +465,7 @@ class FirestoreConversationRepository(
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.CREATE, path)
-            _syncStatus.value = CloudSyncStatus.ERROR
+            if (isActiveSession()) syncTracker.onSynchronousError()
             Result.failure(e)
         }
     }
@@ -445,7 +488,7 @@ class FirestoreConversationRepository(
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.GET, path)
-            _syncStatus.value = CloudSyncStatus.ERROR
+            if (isActiveSession()) syncTracker.onSynchronousError()
             Result.failure(e)
         }
     }
@@ -469,32 +512,66 @@ class FirestoreConversationRepository(
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.UPDATE, path)
-            _syncStatus.value = CloudSyncStatus.ERROR
+            if (isActiveSession()) syncTracker.onSynchronousError()
             Result.failure(e)
         }
     }
 
+    /**
+     * Deletes a conversation and ALL its messages on the server using paginated `Source.SERVER`
+     * reads (max 400 messages per batch) and server-confirmed `WriteBatch` commits.
+     *
+     * Never deletes from an incomplete local cache and never deletes the parent conversation
+     * until its `messages` subcollection is re-verified empty on the server.
+     */
     override suspend fun deleteConversation(conversationId: String): Result<Unit> {
         val path = "users/{uid}/conversations/{conversationId}"
+        val token = syncTracker.beginWrite()
         return try {
             val uid = requireActiveUid()
-            val msgsSnap = messagesCol(uid, conversationId).getWithCacheFallback()
-            val chunks = msgsSnap.documents.chunked(400)
-            for (chunk in chunks) {
-                val batch = db.batch()
-                chunk.forEach { doc -> batch.delete(doc.reference) }
-                enqueueWriteTask(uid, batch.commit(), OperationType.DELETE, path)
+            deleteMessagesSubcollectionFromServer(uid, conversationId)
+            withTimeout(SERVER_OP_TIMEOUT_MS) {
+                conversationsCol(uid).document(conversationId).delete().await()
             }
-            val deleteTask = conversationsCol(uid).document(conversationId).delete()
-            enqueueWriteTask(uid, deleteTask, OperationType.DELETE, path)
+            if (isActiveSession(uid)) {
+                syncTracker.onWriteSuccess(token)
+            }
             Result.success(Unit)
+        } catch (e: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            handleFirestoreError(e, OperationType.DELETE, path)
+            if (isActiveSession()) syncTracker.onWriteFailure(token)
+            Result.failure(e)
         } catch (e: CancellationException) {
+            if (isActiveSession()) syncTracker.onWriteSuccess(token)
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.DELETE, path)
-            _syncStatus.value = CloudSyncStatus.ERROR
+            if (isActiveSession()) syncTracker.onWriteFailure(token)
             Result.failure(e)
         }
+    }
+
+    private suspend fun deleteMessagesSubcollectionFromServer(uid: String, conversationId: String) {
+        val col = messagesCol(uid, conversationId)
+        PaginatedCloudDeleter.deleteAllInPages(
+            pageSize = MESSAGE_PAGE_SIZE,
+            readTimeoutMs = SERVER_OP_TIMEOUT_MS,
+            commitTimeoutMs = SERVER_BATCH_TIMEOUT_MS,
+            idOf = { it.id },
+            fetchNextPage = { limit ->
+                col.orderBy(FieldPath.documentId())
+                    .limit(limit.toLong())
+                    .get(Source.SERVER)
+                    .await()
+                    .documents
+            },
+            deleteBatch = { page ->
+                val batch = db.batch()
+                page.forEach { doc -> batch.delete(doc.reference) }
+                batch.commit().await()
+            }
+        )
     }
 
     /**
@@ -524,7 +601,7 @@ class FirestoreConversationRepository(
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.WRITE, path)
-            _syncStatus.value = CloudSyncStatus.ERROR
+            if (isActiveSession()) syncTracker.onSynchronousError()
             Result.failure(e)
         }
     }
@@ -540,7 +617,7 @@ class FirestoreConversationRepository(
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.DELETE, path)
-            _syncStatus.value = CloudSyncStatus.ERROR
+            if (isActiveSession()) syncTracker.onSynchronousError()
             Result.failure(e)
         }
     }
@@ -551,18 +628,20 @@ class FirestoreConversationRepository(
             val uid = requireActiveUid()
             val list = messagesCol(uid, conversationId)
                 .orderBy("clientCreatedAt", Query.Direction.ASCENDING)
+                .orderBy(FieldPath.documentId(), Query.Direction.ASCENDING)
                 .getWithCacheFallback()
                 .toObjects(
                     CloudMessageDto::class.java,
                     DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
                 )
                 .map { it.toDomain() }
+                .sortedWith(MESSAGE_DETERMINISTIC_COMPARATOR)
             Result.success(list)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.LIST, path)
-            _syncStatus.value = CloudSyncStatus.ERROR
+            if (isActiveSession()) syncTracker.onSynchronousError()
             Result.failure(e)
         }
     }
@@ -584,7 +663,7 @@ class FirestoreConversationRepository(
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.LIST, path)
-            _syncStatus.value = CloudSyncStatus.ERROR
+            if (isActiveSession()) syncTracker.onSynchronousError()
             Result.failure(e)
         }
     }
@@ -642,7 +721,7 @@ class FirestoreConversationRepository(
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.WRITE, path)
-            _syncStatus.value = CloudSyncStatus.ERROR
+            if (isActiveSession()) syncTracker.onSynchronousError()
             Result.failure(e)
         }
     }
@@ -658,7 +737,7 @@ class FirestoreConversationRepository(
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.DELETE, path)
-            _syncStatus.value = CloudSyncStatus.ERROR
+            if (isActiveSession()) syncTracker.onSynchronousError()
             Result.failure(e)
         }
     }
@@ -679,7 +758,7 @@ class FirestoreConversationRepository(
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.UPDATE, path)
-            _syncStatus.value = CloudSyncStatus.ERROR
+            if (isActiveSession()) syncTracker.onSynchronousError()
             Result.failure(e)
         }
     }
@@ -690,70 +769,95 @@ class FirestoreConversationRepository(
         localDatabase: QelionDatabase
     ): Result<Unit> {
         val path = "users/{uid}"
-        _syncStatus.value = CloudSyncStatus.SYNCING
+        val token = syncTracker.beginWrite()
         return try {
             val uid = requireActiveUid()
-            // Server confirmation is mandatory before clearing migrated local Room tables.
-            withTimeout(MIGRATION_SERVER_TIMEOUT_MS) {
-                val docRef = userDocRef(uid)
-                val profileSnap = docRef.get(Source.SERVER).await()
-
-                if (!profileSnap.exists()) {
-                    val createProfile = buildMap<String, Any?> {
-                        put("userId", uid)
-                        put("displayName", user.displayName?.take(120))
-                        put("email", user.email?.take(254))
-                        put("photoUrl", user.photoUrl?.toString()?.take(1024))
-                        put("startupDestination", appPreferences.getStartupDestination().name)
-                        put("developerIntroShown", appPreferences.hasShownDeveloperIntroPrompt())
-                        put("createdAt", FieldValue.serverTimestamp())
-                        put("updatedAt", FieldValue.serverTimestamp())
-                    }.filterValues { it != null } as Map<String, Any>
-                    docRef.set(createProfile).await()
-                } else {
-                    val remoteProfile = profileSnap.toObject(
-                        CloudUserProfileDto::class.java,
-                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-                    )
-                    if (remoteProfile != null) {
-                        val remoteDest = enumValues<StartupDestination>()
-                            .firstOrNull { it.name == remoteProfile.startupDestination }
-                        if (remoteDest != null) {
-                            appPreferences.setStartupDestination(remoteDest)
-                            appPreferences.markStartupChoiceCompleted()
-                        }
-                        if (remoteProfile.developerIntroShown) {
-                            appPreferences.markDeveloperIntroPromptShown()
-                        }
-                    }
-                    val updateProfile = buildMap<String, Any?> {
-                        put("displayName", user.displayName?.take(120))
-                        put("email", user.email?.take(254))
-                        put("photoUrl", user.photoUrl?.toString()?.take(1024))
-                        put("updatedAt", FieldValue.serverTimestamp())
-                    }.filterValues { it != null } as Map<String, Any>
-                    docRef.update(updateProfile).await()
-                }
-
-                // Migrate any local guest Room records; local tables are cleared ONLY after server ACK.
-                migrateLocalRoomRecords(uid, localDatabase)
+            val docRef = userDocRef(uid)
+            val profileSnap = withTimeout(SERVER_OP_TIMEOUT_MS) {
+                docRef.get(Source.SERVER).await()
             }
 
-            _syncStatus.value = CloudSyncStatus.SYNCED
+            if (!profileSnap.exists()) {
+                val createProfile = buildMap<String, Any?> {
+                    put("userId", uid)
+                    put("displayName", user.displayName?.take(120))
+                    put("email", user.email?.take(254))
+                    put("photoUrl", user.photoUrl?.toString()?.take(1024))
+                    put("startupDestination", appPreferences.getStartupDestination().name)
+                    put("developerIntroShown", appPreferences.hasShownDeveloperIntroPrompt())
+                    put("createdAt", FieldValue.serverTimestamp())
+                    put("updatedAt", FieldValue.serverTimestamp())
+                }.filterValues { it != null } as Map<String, Any>
+                withTimeout(SERVER_OP_TIMEOUT_MS) {
+                    docRef.set(createProfile).await()
+                }
+            } else {
+                val remoteProfile = profileSnap.toObject(
+                    CloudUserProfileDto::class.java,
+                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                )
+                if (remoteProfile != null) {
+                    val remoteDest = enumValues<StartupDestination>()
+                        .firstOrNull { it.name == remoteProfile.startupDestination }
+                    if (remoteDest != null) {
+                        appPreferences.setStartupDestination(remoteDest)
+                        appPreferences.markStartupChoiceCompleted()
+                    }
+                    if (remoteProfile.developerIntroShown) {
+                        appPreferences.markDeveloperIntroPromptShown()
+                    }
+                }
+                val updateProfile = buildMap<String, Any?> {
+                    put("displayName", user.displayName?.take(120))
+                    put("email", user.email?.take(254))
+                    put("photoUrl", user.photoUrl?.toString()?.take(1024))
+                    put("updatedAt", FieldValue.serverTimestamp())
+                }.filterValues { it != null } as Map<String, Any>
+                withTimeout(SERVER_OP_TIMEOUT_MS) {
+                    docRef.update(updateProfile).await()
+                }
+            }
+
+            // Paginated N+1-free migration with per-page / per-batch timeouts;
+            // local Room tables are cleared ONLY after every single batch confirms on the server.
+            migrateLocalRoomRecords(uid, localDatabase)
+
+            if (isActiveSession(uid)) {
+                syncTracker.onWriteSuccess(token)
+            }
             Result.success(Unit)
         } catch (e: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
             handleFirestoreError(e, OperationType.WRITE, path)
-            _syncStatus.value = CloudSyncStatus.ERROR
+            if (isActiveSession()) syncTracker.onWriteFailure(token)
             Result.failure(e)
         } catch (e: CancellationException) {
+            if (isActiveSession()) syncTracker.onWriteSuccess(token)
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.WRITE, path)
-            _syncStatus.value = CloudSyncStatus.ERROR
+            if (isActiveSession()) syncTracker.onWriteFailure(token)
             Result.failure(e)
         }
     }
+
+    private suspend fun collectServerDocumentIds(
+        baseQuery: Query,
+        pageSize: Int
+    ): Set<String> = PaginatedCloudMigrationRunner.collectAllPagedIds<DocumentSnapshot>(
+        pageSize = pageSize,
+        opTimeoutMs = SERVER_OP_TIMEOUT_MS,
+        fetchPage = { cursor, limit ->
+            var query = baseQuery
+                .orderBy(FieldPath.documentId())
+                .limit(limit.toLong())
+            if (cursor != null) {
+                query = query.startAfter(cursor)
+            }
+            val docs = query.get(Source.SERVER).await().documents
+            docs.map { it.id } to docs.lastOrNull()
+        }
+    )
 
     private suspend fun migrateLocalRoomRecords(uid: String, localDatabase: QelionDatabase) {
         val convDao = localDatabase.conversationDao()
@@ -765,23 +869,40 @@ class FirestoreConversationRepository(
         val localFacts = withContext(Dispatchers.IO) {
             factDao.getMemoryFactsSnapshot()
         }
+            .filter { it.factKey.trim().isNotEmpty() && it.factValue.trim().isNotEmpty() }
 
-        LocalMigrationCoordinator.migrateAndClearOnSuccess(
+        PaginatedCloudMigrationRunner.migrateWithoutNPlusOne(
             conversations = localConversations,
             facts = localFacts,
-            loadMessages = { conv ->
+            batchSize = MESSAGE_PAGE_SIZE,
+            opTimeoutMs = SERVER_OP_TIMEOUT_MS,
+            batchTimeoutMs = SERVER_BATCH_TIMEOUT_MS,
+            targetConversationIdOf = { conv ->
+                if (LocalMigrationCoordinator.isValidFirestoreId(conv.id)) conv.id else UUID.randomUUID().toString()
+            },
+            targetMessageIdOf = { msg ->
+                if (LocalMigrationCoordinator.isValidFirestoreId(msg.id)) msg.id else UUID.randomUUID().toString()
+            },
+            targetFactIdOf = { fact ->
+                if (LocalMigrationCoordinator.isValidFirestoreId(fact.id)) fact.id else UUID.randomUUID().toString()
+            },
+            fetchExistingConversationIds = {
+                collectServerDocumentIds(conversationsCol(uid), pageSize = MESSAGE_PAGE_SIZE)
+            },
+            fetchExistingMessageIds = { targetConvId ->
+                collectServerDocumentIds(messagesCol(uid, targetConvId), pageSize = MESSAGE_PAGE_SIZE)
+            },
+            fetchExistingFactIds = {
+                collectServerDocumentIds(memoryFactsCol(uid), pageSize = FACT_PAGE_SIZE)
+            },
+            loadLocalMessages = { conv ->
                 withContext(Dispatchers.IO) {
                     convDao.getMessagesSnapshot(conv.id)
                 }
             },
-            uploadConversation = { conv, localMessages ->
-                val targetConvId = if (LocalMigrationCoordinator.isValidFirestoreId(conv.id)) {
-                    conv.id
-                } else {
-                    UUID.randomUUID().toString()
-                }
-                val convRef = conversationsCol(uid).document(targetConvId)
-                if (!convRef.get(Source.SERVER).await().exists()) {
+            writeConversationBatch = { chunk ->
+                val batch = db.batch()
+                for ((targetConvId, conv) in chunk) {
                     val convMap = buildMap<String, Any?> {
                         put("userId", uid)
                         put("title", conv.title.trim().ifEmpty { "Conversație nouă" }.take(200))
@@ -794,55 +915,39 @@ class FirestoreConversationRepository(
                         put("createdAt", FieldValue.serverTimestamp())
                         put("updatedAt", FieldValue.serverTimestamp())
                     }.filterValues { it != null } as Map<String, Any>
-                    convRef.set(convMap).await()
+                    batch.set(conversationsCol(uid).document(targetConvId), convMap)
                 }
-
-                for (chunk in localMessages.chunked(250)) {
-                    val batch = db.batch()
-                    var hasWrites = false
-                    for (msg in chunk) {
-                        val targetMsgId = if (LocalMigrationCoordinator.isValidFirestoreId(msg.id)) {
-                            msg.id
-                        } else {
-                            UUID.randomUUID().toString()
-                        }
-                        val msgRef = messagesCol(uid, targetConvId).document(targetMsgId)
-                        if (!msgRef.get(Source.SERVER).await().exists()) {
-                            val domainMsg = ChatMessage(
-                                id = targetMsgId,
-                                conversationId = targetConvId,
-                                role = enumValues<MessageRole>().firstOrNull { it.name == msg.role }
-                                    ?: MessageRole.USER,
-                                content = msg.content,
-                                attachmentName = msg.attachmentName,
-                                attachmentFormat = msg.attachmentFormat?.let { fmt ->
-                                    enumValues<DocumentFormat>().firstOrNull { it.name == fmt }
-                                },
-                                attachmentContent = msg.attachmentContent,
-                                createdAt = msg.createdAt,
-                                isError = msg.isError
-                            )
-                            batch.set(msgRef, buildMessageMap(uid, domainMsg))
-                            hasWrites = true
-                        }
-                    }
-                    if (hasWrites) {
-                        batch.commit().await()
-                    }
-                }
+                batch.commit().await()
             },
-            uploadFact = { fact ->
-                val cleanKey = fact.factKey.trim().take(200)
-                val cleanValue = fact.factValue.trim().take(4000)
-                if (cleanKey.isEmpty() || cleanValue.isEmpty()) return@migrateAndClearOnSuccess
-
-                val targetFactId = if (LocalMigrationCoordinator.isValidFirestoreId(fact.id)) {
-                    fact.id
-                } else {
-                    UUID.randomUUID().toString()
+            writeMessageBatch = { targetConvId, chunk ->
+                val batch = db.batch()
+                for ((targetMsgId, msg) in chunk) {
+                    val domainMsg = ChatMessage(
+                        id = targetMsgId,
+                        conversationId = targetConvId,
+                        role = enumValues<MessageRole>().firstOrNull { it.name == msg.role }
+                            ?: MessageRole.USER,
+                        content = msg.content,
+                        attachmentName = msg.attachmentName,
+                        attachmentFormat = msg.attachmentFormat?.let { fmt ->
+                            enumValues<DocumentFormat>().firstOrNull { it.name == fmt }
+                        },
+                        attachmentContent = msg.attachmentContent,
+                        createdAt = msg.createdAt,
+                        isError = msg.isError
+                    )
+                    batch.set(
+                        messagesCol(uid, targetConvId).document(targetMsgId),
+                        buildMessageMap(uid, domainMsg)
+                    )
                 }
-                val factRef = memoryFactsCol(uid).document(targetFactId)
-                if (!factRef.get(Source.SERVER).await().exists()) {
+                batch.commit().await()
+            },
+            writeFactBatch = { chunk ->
+                val batch = db.batch()
+                for ((targetFactId, fact) in chunk) {
+                    val cleanKey = fact.factKey.trim().take(200)
+                    val cleanValue = fact.factValue.trim().take(4000)
                     val validSource = fact.sourceConversationId?.trim()?.takeIf {
                         LocalMigrationCoordinator.isValidFirestoreId(it)
                     }
@@ -855,8 +960,9 @@ class FirestoreConversationRepository(
                         put("createdAt", FieldValue.serverTimestamp())
                         put("updatedAt", FieldValue.serverTimestamp())
                     }.filterValues { it != null } as Map<String, Any>
-                    factRef.set(factMap).await()
+                    batch.set(memoryFactsCol(uid).document(targetFactId), factMap)
                 }
+                batch.commit().await()
             },
             clearLocalStorage = {
                 withContext(Dispatchers.IO) {
@@ -919,44 +1025,85 @@ class FirestoreConversationRepository(
         }
     }
 
+    /**
+     * Deletes all Firestore user data (messages, conversations, memory facts, and profile doc)
+     * in paginated, server-confirmed batches with per-page and per-batch timeouts.
+     *
+     * Does NOT delete the Firebase Authentication user account.
+     */
     override suspend fun deleteAllCloudData(): Result<Unit> {
         val path = "users/{uid}"
+        val token = syncTracker.beginWrite()
         return try {
             val uid = requireActiveUid()
-            // Server confirmation is mandatory before reporting cloud deletion success.
-            withTimeout(DELETE_CLOUD_SERVER_TIMEOUT_MS) {
-                val convDocs = conversationsCol(uid).get(Source.SERVER).await().documents
-                for (convDoc in convDocs) {
-                    val msgDocs = convDoc.reference.collection("messages")
+
+            // 1. Delete conversations in pages (draining each conversation's messages subcollection first).
+            PaginatedCloudDeleter.deleteAllInPages(
+                pageSize = CONVERSATION_PAGE_SIZE,
+                readTimeoutMs = SERVER_OP_TIMEOUT_MS,
+                commitTimeoutMs = SERVER_BATCH_TIMEOUT_MS,
+                idOf = { it.id },
+                fetchNextPage = { limit ->
+                    conversationsCol(uid)
+                        .orderBy(FieldPath.documentId())
+                        .limit(limit.toLong())
                         .get(Source.SERVER)
                         .await()
                         .documents
-                    for (chunk in msgDocs.chunked(400)) {
-                        val batch = db.batch()
-                        chunk.forEach { batch.delete(it.reference) }
-                        batch.commit().await()
+                },
+                deleteBatch = { convPage ->
+                    for (convDoc in convPage) {
+                        currentCoroutineContext().ensureActive()
+                        deleteMessagesSubcollectionFromServer(uid, convDoc.id)
                     }
-                    convDoc.reference.delete().await()
-                }
-
-                val factDocs = memoryFactsCol(uid).get(Source.SERVER).await().documents
-                for (chunk in factDocs.chunked(400)) {
                     val batch = db.batch()
-                    chunk.forEach { batch.delete(it.reference) }
+                    convPage.forEach { convDoc -> batch.delete(convDoc.reference) }
                     batch.commit().await()
                 }
+            )
 
+            // 2. Delete memory facts in pages.
+            PaginatedCloudDeleter.deleteAllInPages(
+                pageSize = FACT_PAGE_SIZE,
+                readTimeoutMs = SERVER_OP_TIMEOUT_MS,
+                commitTimeoutMs = SERVER_BATCH_TIMEOUT_MS,
+                idOf = { it.id },
+                fetchNextPage = { limit ->
+                    memoryFactsCol(uid)
+                        .orderBy(FieldPath.documentId())
+                        .limit(limit.toLong())
+                        .get(Source.SERVER)
+                        .await()
+                        .documents
+                },
+                deleteBatch = { factPage ->
+                    val batch = db.batch()
+                    factPage.forEach { factDoc -> batch.delete(factDoc.reference) }
+                    batch.commit().await()
+                }
+            )
+
+            // 3. Delete user profile document last.
+            withTimeout(SERVER_OP_TIMEOUT_MS) {
                 userDocRef(uid).delete().await()
+            }
+
+            if (isActiveSession(uid)) {
+                _serverConfirmedConversationIds.value = emptySet()
+                syncTracker.onWriteSuccess(token)
             }
             Result.success(Unit)
         } catch (e: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
             handleFirestoreError(e, OperationType.DELETE, path)
+            if (isActiveSession()) syncTracker.onWriteFailure(token)
             Result.failure(e)
         } catch (e: CancellationException) {
+            if (isActiveSession()) syncTracker.onWriteSuccess(token)
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.DELETE, path)
+            if (isActiveSession()) syncTracker.onWriteFailure(token)
             Result.failure(e)
         }
     }

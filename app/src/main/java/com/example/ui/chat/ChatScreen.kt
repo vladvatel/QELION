@@ -134,8 +134,7 @@ private val SUPPORTED_DOCUMENT_MIME_TYPES = arrayOf(
     "text/plain",
     "text/markdown",
     "text/x-markdown",
-    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-    "application/octet-stream"
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 )
 
 @Composable
@@ -265,7 +264,7 @@ fun QelionApp(
                         }
                     },
                     onAcceptNotificationPrompt = onAcceptNotificationPrompt,
-                    onDismissNotificationPrompt = viewModel::dismissNotificationPrompt,
+                    onDismissNotificationPrompt = viewModel::declineNotificationPrompt,
                     modifier = Modifier.weight(1f)
                 )
             }
@@ -344,7 +343,7 @@ fun QelionApp(
                         }
                     },
                     onAcceptNotificationPrompt = onAcceptNotificationPrompt,
-                    onDismissNotificationPrompt = viewModel::dismissNotificationPrompt,
+                    onDismissNotificationPrompt = viewModel::declineNotificationPrompt,
                     modifier = Modifier.fillMaxSize()
                 )
             }
@@ -425,6 +424,7 @@ fun QelionApp(
             activeConversationSummary = uiState.activeConversationSummary,
             canSummarizeActive = uiState.messages.count { !it.isError } >= 2,
             isSummarizingMemory = uiState.isSummarizingMemory,
+            isSignedIn = currentUser != null,
             onAddMemoryFact = viewModel::addMemoryFact,
             onDeleteMemoryFact = viewModel::deleteMemoryFact,
             onRefreshSummary = viewModel::summarizeActiveConversation,

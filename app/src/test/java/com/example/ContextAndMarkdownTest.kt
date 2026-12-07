@@ -6,16 +6,19 @@ import com.example.data.ai.FirebaseGeminiAiProvider
 import com.example.data.ai.StreamCascadeExecutor
 import com.example.data.ai.ThinkingStagePlanner
 import com.example.data.memory.DefaultContextManager
+import com.example.data.memory.PromptSecurityFormatter
 import com.example.domain.model.AttachedDocument
 import com.example.domain.model.ChatMessage
 import com.example.domain.model.Conversation
 import com.example.domain.model.DocumentFormat
 import com.example.domain.model.MemoryFact
 import com.example.domain.model.MessageRole
+import com.example.ui.components.IncrementalMarkdownState
 import com.example.ui.components.MarkdownBlock
 import com.example.ui.components.MarkdownParser
 import com.example.ui.components.TableAlignment
 import com.example.ui.components.parseInlineMarkdown
+import com.google.firebase.ai.type.ThinkingLevel
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -209,19 +212,30 @@ class ContextAndMarkdownTest {
     }
 
     @Test
-    fun `model cascade matches reasoning order and official names`() {
+    fun `model cascade matches verified reasoning order official names and summary thinking levels`() {
         assertEquals(
             listOf(
                 "gemini-4-hydrogen" to "Gemini 4 Hydrogen",
                 "gemini-3.8-flash" to "Gemini 3.8 Flash",
-                "gemini-3.6-flash" to "Gemini 3.6 Flash",
-                "gemini-3-flash-preview" to "Gemini 3 Flash",
-                "gemini-3.5-flash-lite" to "Gemini 3.5 Flash-Lite",
-                "gemini-3.1-flash-lite" to "Gemini 3.1 Flash-Lite",
-                "gemma-4-31b-it" to "Gemma 4 31B",
-                "gemma-4-26b-a4b-it" to "Gemma 4 26B"
+                "gemini-3.5-flash-lite" to "Gemini 3.5 Flash-Lite"
             ),
             FirebaseGeminiAiProvider.MODEL_CASCADE.map { it.apiModelId to it.officialName }
+        )
+        assertEquals(
+            listOf("gemini-3.5-flash-lite", "gemini-3.8-flash"),
+            FirebaseGeminiAiProvider.SUMMARY_MODEL_IDS
+        )
+        assertEquals(
+            ThinkingLevel.MINIMAL,
+            FirebaseGeminiAiProvider.thinkingLevelForSummaryModel("gemini-3.5-flash-lite")
+        )
+        assertEquals(
+            ThinkingLevel.LOW,
+            FirebaseGeminiAiProvider.thinkingLevelForSummaryModel("gemini-3.8-flash")
+        )
+        assertEquals(
+            ThinkingLevel.LOW,
+            FirebaseGeminiAiProvider.thinkingLevelForSummaryModel("gemini-4-hydrogen")
         )
     }
 
@@ -236,10 +250,10 @@ class ContextAndMarkdownTest {
                 CascadeStreamCandidate("gemini-3.8-flash", 100L) {
                     flow { throw IllegalStateException("404 model not found") }
                 },
-                CascadeStreamCandidate("gemini-3.6-flash", 100L) {
+                CascadeStreamCandidate("gemini-3.5-flash-lite", 100L) {
                     flow {
                         emit("Rulez modelul ")
-                        emit("Gemini 3.6 Flash prin API.")
+                        emit("Gemini 3.5 Flash-Lite prin API.")
                     }
                 }
             ),
@@ -249,8 +263,145 @@ class ContextAndMarkdownTest {
             onCandidateSelected = { id, _ -> selected.add(id) }
         )
 
-        assertEquals(listOf("gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash"), selected)
-        assertEquals("gemini-3.6-flash", result.modelUsed)
-        assertEquals("Rulez modelul Gemini 3.6 Flash prin API.", result.fullText)
+        assertEquals(listOf("gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash-lite"), selected)
+        assertEquals("gemini-3.5-flash-lite", result.modelUsed)
+        assertEquals("Rulez modelul Gemini 3.5 Flash-Lite prin API.", result.fullText)
+    }
+
+    @Test
+    fun `markdown parser preserves indentation and numbering for nested ordered lists clamped at 3`() {
+        val md = """
+            1. Pas principal
+              1. Subpas nivel 1
+                2. Subpas nivel 2
+                  3. Subpas nivel 3
+                      4. Subpas foarte adânc
+            2. Al doilea pas principal
+        """.trimIndent()
+
+        val items = MarkdownParser.parse(md).filterIsInstance<MarkdownBlock.OrderedItem>()
+        assertEquals(6, items.size)
+        assertEquals(MarkdownBlock.OrderedItem("1", "Pas principal", indentLevel = 0), items[0])
+        assertEquals(MarkdownBlock.OrderedItem("1", "Subpas nivel 1", indentLevel = 1), items[1])
+        assertEquals(MarkdownBlock.OrderedItem("2", "Subpas nivel 2", indentLevel = 2), items[2])
+        assertEquals(MarkdownBlock.OrderedItem("3", "Subpas nivel 3", indentLevel = 3), items[3])
+        assertEquals(MarkdownBlock.OrderedItem("4", "Subpas foarte adânc", indentLevel = 3), items[4])
+        assertEquals(MarkdownBlock.OrderedItem("2", "Al doilea pas principal", indentLevel = 0), items[5])
+    }
+
+    @Test
+    fun `markdown parser joins multi-line blockquotes cleanly`() {
+        val md = """
+            > Prima linie a citatului
+            > A doua linie importantă
+            > A treia linie cu **accent**
+        """.trimIndent()
+
+        val blocks = MarkdownParser.parse(md)
+        assertEquals(1, blocks.size)
+        val quote = blocks[0] as MarkdownBlock.BlockQuote
+        assertEquals(
+            "Prima linie a citatului\nA doua linie importantă\nA treia linie cu **accent**",
+            quote.text
+        )
+    }
+
+    @Test
+    fun `incremental markdown parser matches full parser across streaming chunks including blank lines inside code fences`() {
+        val fullMarkdown = """
+            # Raport QELION
+
+            Primul paragraf cu **text îngroșat** și `cod`.
+
+            1. Element principal
+              1. Sub-element ordonat
+              - Sub-element bullet
+
+            > Citat pe prima linie
+            > Citat pe a doua linie
+
+            ```kotlin
+            fun alpha() {
+                val x = 1
+
+                println(x)
+            }
+            ```
+
+            | Coloană | Valoare |
+            | :--- | ---: |
+            | Test | 42 |
+
+            Paragraf final de concluzie.
+        """.trimIndent()
+
+        val state = IncrementalMarkdownState()
+        val step = 7
+        var pos = 0
+        while (pos < fullMarkdown.length) {
+            pos = (pos + step).coerceAtMost(fullMarkdown.length)
+            val prefix = fullMarkdown.substring(0, pos)
+            val incremental = state.parse(prefix)
+            val reference = MarkdownParser.parse(prefix)
+            assertEquals("Mismatch at prefix length $pos", reference, incremental)
+        }
+        assertTrue("Expected incremental tail reparsing during streaming", state.reParsedTailCount > 0)
+    }
+
+    @Test
+    fun `context manager enforces total budget priority order and caps memory facts at 15`() {
+        val tightBudget = 1_800
+        val manager = DefaultContextManager(maxTotalContextChars = tightBudget)
+        val userQuestion = "Rezumă punctele critice din contractul atașat."
+        val hugeDoc = AttachedDocument(
+            id = "doc-1",
+            fileName = "contract.pdf",
+            mimeType = "application/pdf",
+            format = DocumentFormat.PDF,
+            extractedText = "D".repeat(5_000),
+            charCount = 5_000,
+            wasTruncated = false
+        )
+        val history = listOf(
+            ChatMessage("m1", "c1", MessageRole.USER, "H_OLD " + "O".repeat(400), createdAt = 1L),
+            ChatMessage("m2", "c1", MessageRole.ASSISTANT, "H_NEW " + "N".repeat(120), createdAt = 2L)
+        )
+        val facts = (1..20).map { i ->
+            MemoryFact("f$i", "Cheie$i", "Valoare$i", "c1", i.toLong())
+        }
+        val conv = Conversation("c1", "Contract", 1L, 2L, summaryMemory = "Rezumat conversație.")
+
+        // Huge doc: user request is never dropped, document is truncated with explicit warning
+        val docWindow = manager.buildContextWindow(conv, history, facts, userQuestion, hugeDoc)
+        assertTrue(docWindow.currentPrompt.contains(userQuestion))
+        assertTrue(docWindow.attachedDocumentWasTruncated)
+        assertTrue(docWindow.currentPrompt.contains(PromptSecurityFormatter.DOCUMENT_TRUNCATED_NOTICE))
+        assertTrue("Expected totalChars (${docWindow.totalChars}) <= $tightBudget", docWindow.totalChars <= tightBudget)
+
+        // Small prompt: newest history prioritized over oldest, summary & max 15 facts respected
+        val mediumManager = DefaultContextManager(maxTotalContextChars = 4_000)
+        val mediumWindow = mediumManager.buildContextWindow(
+            conversation = conv,
+            messages = listOf(
+                ChatMessage("old-u", "c1", MessageRole.USER, "OLD_TURN " + "X".repeat(3_500), createdAt = 1L),
+                ChatMessage("old-a", "c1", MessageRole.ASSISTANT, "OLD_REPLY " + "Y".repeat(1_000), createdAt = 2L),
+                ChatMessage("recent-u", "c1", MessageRole.USER, "RECENT_TURN", createdAt = 3L),
+                ChatMessage("recent-a", "c1", MessageRole.ASSISTANT, "RECENT_REPLY", createdAt = 4L)
+            ),
+            memoryFacts = facts,
+            pendingUserText = "Întrebare scurtă",
+            pendingDocument = null
+        )
+        assertTrue(mediumWindow.totalChars <= 4_000)
+        assertTrue(mediumWindow.history.any { it.text.contains("RECENT_TURN") })
+        assertTrue(mediumWindow.history.any { it.text.contains("RECENT_REPLY") })
+        assertFalse(mediumWindow.history.any { it.text.contains("OLD_TURN") })
+        val ref = requireNotNull(mediumWindow.untrustedReferenceContext)
+        assertTrue(ref.contains("Rezumat conversație."))
+        // At most 15 memory facts may ever be serialized (Cheie16..20 must be absent)
+        assertFalse(ref.contains("Cheie16"))
+        assertFalse(ref.contains("Cheie20"))
+        assertEquals(15, PromptSecurityFormatter.MAX_MEMORY_FACTS)
+        assertEquals(150_000, DefaultContextManager.MAX_TOTAL_CONTEXT_CHARS)
     }
 }

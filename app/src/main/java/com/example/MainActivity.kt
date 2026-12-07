@@ -6,6 +6,8 @@ import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -16,8 +18,11 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.credentials.CredentialManager
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.core.appcheck.configureAppCheck
+import com.example.core.auth.AuthFlowCoordinator
+import com.example.core.auth.SessionContainerViewModel
 import com.example.core.auth.attemptAutoSignIn
 import com.example.core.auth.authStateFlow
 import com.example.core.auth.onGoogleSignInClicked
@@ -65,6 +70,8 @@ class MainActivity : ComponentActivity() {
                 val appPreferences = remember { SharedPrefsAppPreferences(applicationContext) }
                 val credentialManager = remember { CredentialManager.create(this@MainActivity) }
                 val coroutineScope = rememberCoroutineScope()
+                val authCoordinator = remember { AuthFlowCoordinator() }
+                val sessionContainer: SessionContainerViewModel = viewModel()
                 val currentUser by remember { Firebase.auth.authStateFlow() }
                     .collectAsStateWithLifecycle(initialValue = Firebase.auth.currentUser)
 
@@ -72,8 +79,12 @@ class MainActivity : ComponentActivity() {
                     mutableStateOf(appPreferences.hasSeenAuthScreen())
                 }
                 var autoSignInAttempted by rememberSaveable { mutableStateOf(false) }
-                var isSigningIn by remember { mutableStateOf(false) }
+                val isSigningIn by authCoordinator.isSigningIn.collectAsStateWithLifecycle()
                 var authError by remember { mutableStateOf<String?>(null) }
+
+                DisposableEffect(authCoordinator) {
+                    onDispose { authCoordinator.cancelAll() }
+                }
 
                 LaunchedEffect(currentUser?.uid) {
                     if (currentUser != null) {
@@ -88,90 +99,113 @@ class MainActivity : ComponentActivity() {
                         Firebase.auth.currentUser == null
                     ) {
                         autoSignInAttempted = true
-                        attemptAutoSignIn(
-                            context = this@MainActivity,
-                            credentialManager = credentialManager,
-                            onAuthSuccess = {
-                                appPreferences.markAuthScreenSeen()
-                                authError = null
-                                guestModeSession = false
-                            },
-                            onUnauthenticated = {},
-                            scope = coroutineScope
-                        )
+                        authCoordinator.startAutoSignIn { token ->
+                            attemptAutoSignIn(
+                                context = this@MainActivity,
+                                credentialManager = credentialManager,
+                                onAuthSuccess = {
+                                    if (authCoordinator.isActiveToken(token)) {
+                                        appPreferences.markAuthScreenSeen()
+                                        authError = null
+                                        guestModeSession = false
+                                        authCoordinator.complete(token)
+                                    }
+                                },
+                                onUnauthenticated = {
+                                    authCoordinator.complete(token)
+                                },
+                                scope = coroutineScope
+                            )
+                        }
                     }
                 }
 
                 val triggerGoogleSignIn: () -> Unit = {
-                    if (!isSigningIn) {
-                        isSigningIn = true
-                        authError = null
+                    authError = null
+                    authCoordinator.startManualSignIn { token ->
                         onGoogleSignInClicked(
                             context = this@MainActivity,
                             credentialManager = credentialManager,
                             onAuthSuccess = {
-                                appPreferences.markAuthScreenSeen()
-                                isSigningIn = false
-                                authError = null
-                                guestModeSession = false
+                                if (authCoordinator.isActiveToken(token)) {
+                                    appPreferences.markAuthScreenSeen()
+                                    authError = null
+                                    guestModeSession = false
+                                    authCoordinator.complete(token)
+                                }
                             },
                             onAuthError = { message ->
-                                isSigningIn = false
-                                authError = message
+                                if (authCoordinator.isActiveToken(token)) {
+                                    authError = message
+                                    authCoordinator.complete(token)
+                                }
                             },
                             scope = coroutineScope,
                             onAuthCancelled = {
-                                isSigningIn = false
+                                authCoordinator.complete(token)
                             }
                         )
                     }
                 }
 
                 if (currentUser == null && !guestModeSession) {
+                    LaunchedEffect(Unit) {
+                        sessionContainer.storeManager.invalidateCurrentSession()
+                    }
                     AuthScreen(
                         isSigningIn = isSigningIn,
                         authError = authError,
                         onSignInClick = triggerGoogleSignIn,
                         onContinueWithoutAccount = {
+                            authCoordinator.cancelAll()
                             appPreferences.markAuthScreenSeen()
                             guestModeSession = true
                             authError = null
                         }
                     )
                 } else {
-                    val sessionKey = currentUser?.uid ?: "guest"
-                    key(sessionKey) {
-                        val chatViewModel: ChatViewModel = viewModel(
-                            key = sessionKey,
-                            factory = ChatViewModelFactory(application, currentUser)
-                        )
-                        val userSummary = currentUser?.let { user ->
-                            AuthUserSummary(
-                                uid = user.uid,
-                                displayName = user.displayName,
-                                email = user.email
+                    val accountKey = currentUser?.uid ?: "guest"
+                    val sessionHandle = remember(accountKey) {
+                        sessionContainer.storeManager.acquire(accountKey)
+                    }
+                    key(sessionHandle.compositeKey) {
+                        CompositionLocalProvider(LocalViewModelStoreOwner provides sessionHandle.owner) {
+                            val chatViewModel: ChatViewModel = viewModel(
+                                viewModelStoreOwner = sessionHandle.owner,
+                                key = sessionHandle.compositeKey,
+                                factory = ChatViewModelFactory(application, currentUser)
                             )
-                        }
-                        QelionApp(
-                            viewModel = chatViewModel,
-                            currentUser = userSummary,
-                            isSigningIn = isSigningIn,
-                            authError = authError,
-                            onDismissAuthError = { authError = null },
-                            onSignInWithGoogle = triggerGoogleSignIn,
-                            onSignOut = {
-                                chatViewModel.prepareForSignOut()
-                                signOut(
-                                    credentialManager = credentialManager,
-                                    scope = coroutineScope,
-                                    onSignOutComplete = {
-                                        appPreferences.markAuthScreenSeen()
-                                        guestModeSession = true
-                                        authError = null
-                                    }
+                            val userSummary = currentUser?.let { user ->
+                                AuthUserSummary(
+                                    uid = user.uid,
+                                    displayName = user.displayName,
+                                    email = user.email
                                 )
                             }
-                        )
+                            QelionApp(
+                                viewModel = chatViewModel,
+                                currentUser = userSummary,
+                                isSigningIn = isSigningIn,
+                                authError = authError,
+                                onDismissAuthError = { authError = null },
+                                onSignInWithGoogle = triggerGoogleSignIn,
+                                onSignOut = {
+                                    val signingOutGeneration = sessionHandle.generation
+                                    authCoordinator.cancelAll()
+                                    chatViewModel.prepareForSignOut()
+                                    signOut(
+                                        credentialManager = credentialManager,
+                                        scope = coroutineScope,
+                                        onSignOutComplete = {
+                                            sessionContainer.storeManager.invalidateSession(signingOutGeneration)
+                                            appPreferences.markAuthScreenSeen()
+                                            guestModeSession = true
+                                            authError = null
+                                        }
+                                    )
+                                }
+                            )
+                        }
                     }
                 }
             }

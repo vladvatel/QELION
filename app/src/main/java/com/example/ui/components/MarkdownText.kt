@@ -82,7 +82,11 @@ sealed interface MarkdownBlock {
     data class Paragraph(val text: String) : MarkdownBlock
     data class CodeBlock(val language: String, val code: String) : MarkdownBlock
     data class BulletItem(val indentLevel: Int, val text: String) : MarkdownBlock
-    data class OrderedItem(val number: String, val text: String) : MarkdownBlock
+    data class OrderedItem(
+        val number: String,
+        val text: String,
+        val indentLevel: Int = 0
+    ) : MarkdownBlock
     data class BlockQuote(val text: String) : MarkdownBlock
     data class Table(
         val headers: List<String>,
@@ -201,7 +205,14 @@ object MarkdownParser {
             val orderedMatch = orderedRegex.matchEntire(line)
             if (orderedMatch != null) {
                 flushParagraph()
-                blocks.add(MarkdownBlock.OrderedItem(orderedMatch.groupValues[2], orderedMatch.groupValues[3]))
+                val indent = (orderedMatch.groupValues[1].length / 2).coerceAtMost(3)
+                blocks.add(
+                    MarkdownBlock.OrderedItem(
+                        number = orderedMatch.groupValues[2],
+                        text = orderedMatch.groupValues[3],
+                        indentLevel = indent
+                    )
+                )
                 i++
                 continue
             }
@@ -259,119 +270,259 @@ object MarkdownParser {
     }
 }
 
+/**
+ * Exact incremental Markdown parser for monotonic streaming updates.
+ *
+ * Caches completed blocks strictly before the last blank-line (`\n\n`) boundary outside any
+ * open fenced code block (where `parse(prefix + tail) == parse(prefix) + parse(tail)` holds
+ * unconditionally in [MarkdownParser]), re-parsing only the trailing active block on each delta.
+ */
+class IncrementalMarkdownState {
+    private var lastRawMarkdown: String = ""
+    private var lastNormalized: String = ""
+    private var stablePrefixLength: Int = 0
+    private var stableBlocks: List<MarkdownBlock> = emptyList()
+    private var cachedBlocks: List<MarkdownBlock> = emptyList()
+
+    var reParsedTailCount: Int = 0
+        private set
+
+    var fullParseCount: Int = 0
+        private set
+
+    fun parse(rawMarkdown: String): List<MarkdownBlock> {
+        if (rawMarkdown == lastRawMarkdown) return cachedBlocks
+
+        val normalized = if (rawMarkdown.contains('\r')) {
+            rawMarkdown.replace("\r\n", "\n")
+        } else {
+            rawMarkdown
+        }
+
+        val canReusePrefix = stablePrefixLength > 0 &&
+            normalized.length >= lastNormalized.length &&
+            normalized.startsWith(lastNormalized) &&
+            lastNormalized.length >= stablePrefixLength
+
+        val nextBlocks = if (canReusePrefix) {
+            reParsedTailCount += 1
+            val tail = normalized.substring(stablePrefixLength)
+            val newBoundaryInTail = findLastSafeBoundaryOffset(tail)
+            if (newBoundaryInTail > 0) {
+                val newlyCommitted = tail.substring(0, newBoundaryInTail)
+                val remainingTail = tail.substring(newBoundaryInTail)
+                val committedBlocks = MarkdownParser.parse(newlyCommitted)
+                stableBlocks = stableBlocks + committedBlocks
+                stablePrefixLength += newBoundaryInTail
+                val tailBlocks = if (remainingTail.isEmpty()) emptyList() else MarkdownParser.parse(remainingTail)
+                stableBlocks + tailBlocks
+            } else {
+                val tailBlocks = if (tail.isEmpty()) emptyList() else MarkdownParser.parse(tail)
+                stableBlocks + tailBlocks
+            }
+        } else {
+            fullParseCount += 1
+            val boundary = findLastSafeBoundaryOffset(normalized)
+            if (boundary > 0) {
+                val prefix = normalized.substring(0, boundary)
+                val tail = normalized.substring(boundary)
+                stableBlocks = MarkdownParser.parse(prefix)
+                stablePrefixLength = boundary
+                val tailBlocks = if (tail.isEmpty()) emptyList() else MarkdownParser.parse(tail)
+                stableBlocks + tailBlocks
+            } else {
+                stableBlocks = emptyList()
+                stablePrefixLength = 0
+                MarkdownParser.parse(normalized)
+            }
+        }
+
+        lastRawMarkdown = rawMarkdown
+        lastNormalized = normalized
+        cachedBlocks = nextBlocks
+        return nextBlocks
+    }
+
+    companion object {
+        /**
+         * Finds the character offset right after the last blank line (`\n\n`) that occurs
+         * outside any fenced code block (even number of ```` ``` ```` fence lines prior to it).
+         */
+        internal fun findLastSafeBoundaryOffset(normalized: String): Int {
+            var inFence = false
+            var lineStart = 0
+            var lastSafeOffset = 0
+            var previousLineWasBlank = false
+            val len = normalized.length
+
+            while (lineStart <= len) {
+                val nlIdx = normalized.indexOf('\n', lineStart)
+                val lineEnd = if (nlIdx == -1) len else nlIdx
+                val trimmed = normalized.substring(lineStart, lineEnd).trim()
+
+                if (trimmed.startsWith("```")) {
+                    inFence = !inFence
+                    previousLineWasBlank = false
+                } else if (trimmed.isEmpty() && !inFence) {
+                    if (nlIdx != -1 && !previousLineWasBlank && lineStart > 0) {
+                        lastSafeOffset = nlIdx + 1
+                    }
+                    previousLineWasBlank = true
+                } else {
+                    previousLineWasBlank = false
+                }
+
+                if (nlIdx == -1) break
+                lineStart = nlIdx + 1
+            }
+            return lastSafeOffset
+        }
+    }
+}
+
 @Composable
 fun MarkdownText(
     markdown: String,
     modifier: Modifier = Modifier
 ) {
-    val blocks = remember(markdown) { MarkdownParser.parse(markdown) }
+    val parserState = remember { IncrementalMarkdownState() }
+    val blocks = remember(markdown) { parserState.parse(markdown) }
     val uriHandler = LocalUriHandler.current
 
-    SelectionContainer {
-        Column(
-            modifier = modifier,
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            blocks.forEach { block ->
-                when (block) {
-                    is MarkdownBlock.Heading -> {
-                        val style = when (block.level) {
-                            1 -> MaterialTheme.typography.headlineMedium
-                            2 -> MaterialTheme.typography.headlineSmall
-                            3 -> MaterialTheme.typography.titleMedium
-                            else -> MaterialTheme.typography.titleSmall
-                        }
+    // Scope SelectionContainer to individual selectable text blocks (and code text inside
+    // CodeBlockCard) instead of wrapping the entire Column, avoiding gesture conflicts with
+    // horizontalScroll containers (code blocks & tables) and copy IconButtons.
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        blocks.forEach { block ->
+            when (block) {
+                is MarkdownBlock.Heading -> {
+                    val style = when (block.level) {
+                        1 -> MaterialTheme.typography.headlineMedium
+                        2 -> MaterialTheme.typography.headlineSmall
+                        3 -> MaterialTheme.typography.titleMedium
+                        else -> MaterialTheme.typography.titleSmall
+                    }
+                    val annotated = remember(block.text, uriHandler) {
+                        parseInlineMarkdown(block.text, uriHandler)
+                    }
+                    SelectionContainer {
                         Text(
-                            text = parseInlineMarkdown(block.text, uriHandler),
+                            text = annotated,
                             style = style,
                             color = QelionTextPrimary,
                             modifier = Modifier.padding(top = 4.dp)
                         )
                     }
+                }
 
-                    is MarkdownBlock.Paragraph -> {
+                is MarkdownBlock.Paragraph -> {
+                    val annotated = remember(block.text, uriHandler) {
+                        parseInlineMarkdown(block.text, uriHandler)
+                    }
+                    SelectionContainer {
                         Text(
-                            text = parseInlineMarkdown(block.text, uriHandler),
+                            text = annotated,
                             style = MaterialTheme.typography.bodyLarge,
                             color = QelionTextPrimary
                         )
                     }
+                }
 
-                    is MarkdownBlock.BulletItem -> {
-                        Row(
-                            modifier = Modifier.padding(start = (block.indentLevel * 14).dp),
-                            verticalAlignment = Alignment.Top
-                        ) {
-                            Text(
-                                text = "•",
-                                style = MaterialTheme.typography.bodyLarge,
-                                color = QelionBlueBright,
-                                modifier = Modifier.padding(end = 8.dp)
-                            )
-                            Text(
-                                text = parseInlineMarkdown(block.text, uriHandler),
-                                style = MaterialTheme.typography.bodyLarge,
-                                color = QelionTextPrimary,
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
+                is MarkdownBlock.BulletItem -> {
+                    val annotated = remember(block.text, uriHandler) {
+                        parseInlineMarkdown(block.text, uriHandler)
                     }
-
-                    is MarkdownBlock.OrderedItem -> {
-                        Row(verticalAlignment = Alignment.Top) {
-                            Text(
-                                text = "${block.number}.",
-                                style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
-                                color = QelionBlueBright,
-                                modifier = Modifier.padding(end = 8.dp)
-                            )
-                            Text(
-                                text = parseInlineMarkdown(block.text, uriHandler),
-                                style = MaterialTheme.typography.bodyLarge,
-                                color = QelionTextPrimary,
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
-                    }
-
-                    is MarkdownBlock.BlockQuote -> {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(QelionCharcoalElevated.copy(alpha = 0.6f))
-                                .padding(vertical = 8.dp, horizontal = 12.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .width(3.dp)
-                                    .height(20.dp)
-                                    .background(QelionBlue, RoundedCornerShape(2.dp))
-                            )
-                            Spacer(modifier = Modifier.width(10.dp))
-                            Text(
-                                text = parseInlineMarkdown(block.text, uriHandler),
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = QelionTextSecondary,
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
-                    }
-
-                    is MarkdownBlock.CodeBlock -> {
-                        CodeBlockCard(language = block.language, code = block.code)
-                    }
-
-                    is MarkdownBlock.Table -> {
-                        MarkdownTableCard(table = block, uriHandler = uriHandler)
-                    }
-
-                    MarkdownBlock.Divider -> {
-                        HorizontalDivider(
-                            modifier = Modifier.padding(vertical = 4.dp),
-                            color = QelionSubtleDivider
+                    Row(
+                        modifier = Modifier.padding(start = (block.indentLevel * 14).dp),
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        Text(
+                            text = "•",
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = QelionBlueBright,
+                            modifier = Modifier.padding(end = 8.dp)
                         )
+                        SelectionContainer(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = annotated,
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = QelionTextPrimary
+                            )
+                        }
                     }
+                }
+
+                is MarkdownBlock.OrderedItem -> {
+                    val annotated = remember(block.text, uriHandler) {
+                        parseInlineMarkdown(block.text, uriHandler)
+                    }
+                    Row(
+                        modifier = Modifier.padding(start = (block.indentLevel * 14).dp),
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        Text(
+                            text = "${block.number}.",
+                            style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
+                            color = QelionBlueBright,
+                            modifier = Modifier.padding(end = 8.dp)
+                        )
+                        SelectionContainer(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = annotated,
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = QelionTextPrimary
+                            )
+                        }
+                    }
+                }
+
+                is MarkdownBlock.BlockQuote -> {
+                    val annotated = remember(block.text, uriHandler) {
+                        parseInlineMarkdown(block.text, uriHandler)
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(IntrinsicSize.Min)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(QelionCharcoalElevated.copy(alpha = 0.6f))
+                            .padding(vertical = 8.dp, horizontal = 12.dp)
+                            .testTag("markdown_blockquote")
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .width(3.dp)
+                                .fillMaxHeight()
+                                .background(QelionBlue, RoundedCornerShape(2.dp))
+                                .testTag("markdown_blockquote_bar")
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        SelectionContainer(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = annotated,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = QelionTextSecondary
+                            )
+                        }
+                    }
+                }
+
+                is MarkdownBlock.CodeBlock -> {
+                    CodeBlockCard(language = block.language, code = block.code)
+                }
+
+                is MarkdownBlock.Table -> {
+                    MarkdownTableCard(table = block, uriHandler = uriHandler)
+                }
+
+                MarkdownBlock.Divider -> {
+                    HorizontalDivider(
+                        modifier = Modifier.padding(vertical = 4.dp),
+                        color = QelionSubtleDivider
+                    )
                 }
             }
         }
@@ -528,13 +679,15 @@ private fun CodeBlockCard(
                 .horizontalScroll(rememberScrollState())
                 .padding(12.dp)
         ) {
-            Text(
-                text = code,
-                fontFamily = JetBrainsMonoFontFamily,
-                fontSize = 13.sp,
-                lineHeight = 19.sp,
-                color = QelionTextPrimary
-            )
+            SelectionContainer {
+                Text(
+                    text = code,
+                    fontFamily = JetBrainsMonoFontFamily,
+                    fontSize = 13.sp,
+                    lineHeight = 19.sp,
+                    color = QelionTextPrimary
+                )
+            }
         }
     }
 }

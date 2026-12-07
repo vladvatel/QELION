@@ -25,18 +25,21 @@ import com.example.data.local.StartupDestination
 import com.example.data.memory.ContextManager
 import com.example.data.memory.ContextTurn
 import com.example.data.memory.DefaultContextManager
+import com.example.data.memory.PromptSecurityFormatter
 import com.example.data.repository.CloudSyncCapable
 import com.example.data.repository.ConversationRepository
 import com.example.data.repository.FirestoreConversationRepository
 import com.example.data.repository.FirestoreReadFallback
+import com.example.data.repository.FirestoreStreamRetryPolicy
+import com.example.data.repository.FirestoreStreamRetryPolicy.retryOnTransientFirestoreErrors
 import com.example.data.repository.OperationType
 import com.example.data.repository.RoomConversationRepository
 import com.example.domain.model.ChatMessage
+import com.example.domain.model.MemoryFact
 import com.example.domain.model.MessageRole
 import com.example.domain.model.WebGroundingInfo
 import com.example.ui.components.CloudSyncStatus
 import com.google.firebase.auth.FirebaseUser
-import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -49,7 +52,50 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.util.UUID
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Ownership-token concurrency gate for generation/submission operations.
+ *
+ * Each operation receives a monotonically increasing unique token. A delayed `finally`
+ * block from a cancelled operation cannot release the lock or mutate UI state belonging
+ * to a newer operation.
+ */
+class GenerationOperationGate {
+    private val sequence = AtomicLong(0L)
+    private val activeToken = AtomicLong(0L)
+
+    fun tryAcquire(): Long? {
+        val candidate = sequence.incrementAndGet()
+        return if (activeToken.compareAndSet(0L, candidate)) candidate else null
+    }
+
+    fun isOwner(token: Long): Boolean = token > 0L && activeToken.get() == token
+
+    fun releaseIfOwner(token: Long): Boolean {
+        if (token <= 0L) return false
+        return activeToken.compareAndSet(token, 0L)
+    }
+
+    fun forceInvalidate(): Long = activeToken.getAndSet(0L)
+
+    fun currentToken(): Long = activeToken.get()
+}
+
+/**
+ * Pure helper enforcing the active memory facts cap while permitting updates to existing keys.
+ */
+internal fun canAddOrUpdateMemoryFact(
+    existingFacts: List<MemoryFact>,
+    candidateKey: String,
+    maxFacts: Int = PromptSecurityFormatter.MAX_MEMORY_FACTS
+): Boolean {
+    val cleanKey = candidateKey.trim()
+    if (cleanKey.isEmpty()) return false
+    if (existingFacts.size < maxFacts) return true
+    return existingFacts.any { it.key.trim().equals(cleanKey, ignoreCase = true) }
+}
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class ChatViewModel(
@@ -71,6 +117,7 @@ class ChatViewModel(
     private val errorLogger: (String) -> Unit = { message ->
         runCatching { Log.e(TAG, message) }
     },
+    private val retryDelayFn: suspend (Long) -> Unit = { kotlinx.coroutines.delay(it) },
     private val cloudInitializer: (suspend () -> Result<Unit>)? =
         if (repository is CloudSyncCapable && currentFirebaseUser != null && localDatabase != null) {
             {
@@ -92,8 +139,12 @@ class ChatViewModel(
     }
 
     private val syncCapable: CloudSyncCapable? = repository as? CloudSyncCapable
+
+    @Volatile
     private var isSigningOut = false
-    private val submissionLock = AtomicBoolean(false)
+    private val operationGate = GenerationOperationGate()
+    private val pendingPartialSavesByConversation = ConcurrentHashMap<String, Job>()
+    private val pendingLocalConversationIds = ConcurrentHashMap.newKeySet<String>()
 
     private val _uiState = MutableStateFlow(
         ChatUiState(
@@ -113,7 +164,9 @@ class ChatViewModel(
         if (syncCapable != null) {
             viewModelScope.launch {
                 syncCapable.syncStatus.collect { status ->
-                    _uiState.update { it.copy(syncStatus = status) }
+                    if (!isSigningOut) {
+                        _uiState.update { it.copy(syncStatus = status) }
+                    }
                 }
             }
             viewModelScope.launch {
@@ -123,6 +176,19 @@ class ChatViewModel(
                             mapAsyncWriteErrorResId(writeError.operationType),
                             writeError.throwable
                         )
+                    }
+                }
+            }
+            viewModelScope.launch {
+                syncCapable.serverConfirmedConversationIds.collect { confirmedIds ->
+                    if (confirmedIds == null || isSigningOut) return@collect
+                    pendingLocalConversationIds.removeAll(confirmedIds)
+                    val activeId = activeConversationIdFlow.value
+                    if (activeId != null &&
+                        activeId !in confirmedIds &&
+                        activeId !in pendingLocalConversationIds
+                    ) {
+                        resetDeletedActiveConversation(activeId)
                     }
                 }
             }
@@ -160,6 +226,12 @@ class ChatViewModel(
 
         viewModelScope.launch {
             repository.observeConversations()
+                .retryOnTransientFirestoreErrors(
+                    shouldContinue = { !isSigningOut },
+                    onError = { error, _ -> handleRepositoryFlowError(error) },
+                    onRecovered = { clearTransientStreamError() },
+                    delayFn = retryDelayFn
+                )
                 .catch { error -> handleRepositoryFlowError(error) }
                 .collect { conversations ->
                     if (!initializedDefaultConversation) {
@@ -192,7 +264,11 @@ class ChatViewModel(
                             it.copy(
                                 conversations = conversations,
                                 activeConversationTitle = currentConv?.title ?: it.activeConversationTitle,
-                                activeConversationSummary = currentConv?.summaryMemory
+                                activeConversationSummary = if (currentConv != null) {
+                                    currentConv.summaryMemory
+                                } else {
+                                    it.activeConversationSummary
+                                }
                             )
                         }
                     }
@@ -206,9 +282,13 @@ class ChatViewModel(
                         flowOf(emptyList())
                     } else {
                         repository.observeMessages(convId)
-                            .catch { error ->
-                                handleRepositoryFlowError(error)
-                            }
+                            .retryOnTransientFirestoreErrors(
+                                shouldContinue = { !isSigningOut && activeConversationIdFlow.value == convId },
+                                onError = { error, _ -> handleRepositoryFlowError(error) },
+                                onRecovered = { clearTransientStreamError() },
+                                delayFn = retryDelayFn
+                            )
+                            .catch { error -> handleRepositoryFlowError(error) }
                     }
                 }
                 .collect { messages ->
@@ -218,6 +298,12 @@ class ChatViewModel(
 
         viewModelScope.launch {
             repository.observeMemoryFacts()
+                .retryOnTransientFirestoreErrors(
+                    shouldContinue = { !isSigningOut },
+                    onError = { error, _ -> handleRepositoryFlowError(error) },
+                    onRecovered = { clearTransientStreamError() },
+                    delayFn = retryDelayFn
+                )
                 .catch { error -> handleRepositoryFlowError(error) }
                 .collect { facts ->
                     _uiState.update {
@@ -230,6 +316,42 @@ class ChatViewModel(
         }
     }
 
+    private fun resetDeletedActiveConversation(deletedConversationId: String) {
+        if (activeConversationIdFlow.value != deletedConversationId) return
+        val activeMessageIds = _uiState.value.messages.mapTo(HashSet()) { it.id }
+        cancelActiveGeneration()
+        summarizationJob?.cancel()
+        summarizationJob = null
+        activeConversationIdFlow.value = null
+        _uiState.update { state ->
+            if (state.activeConversationId != deletedConversationId) {
+                state
+            } else {
+                state.copy(
+                    activeConversationId = null,
+                    activeConversationTitle = null,
+                    activeConversationSummary = null,
+                    messages = emptyList(),
+                    generationError = null,
+                    streamingText = "",
+                    streamingGrounding = null,
+                    sessionGroundingByMessageId = state.sessionGroundingByMessageId - activeMessageIds,
+                    thinkingStages = emptyList(),
+                    isSending = false,
+                    isGenerating = false,
+                    isSummarizingMemory = false
+                )
+            }
+        }
+    }
+
+    private fun clearTransientStreamError() {
+        val genericMsg = stringResolver(R.string.sync_error_generic)
+        _uiState.update { state ->
+            if (state.syncError == genericMsg) state.copy(syncError = null) else state
+        }
+    }
+
     private fun mapAsyncWriteErrorResId(operationType: OperationType): Int = when (operationType) {
         OperationType.CREATE -> R.string.error_storage_create_conversation
         OperationType.DELETE -> R.string.sync_error_async_write_failed
@@ -239,9 +361,7 @@ class ChatViewModel(
     }
 
     private fun handleRepositoryFlowError(error: Throwable) {
-        val firestoreError = generateSequence(error) { it.cause }
-            .filterIsInstance<FirebaseFirestoreException>()
-            .firstOrNull()
+        val firestoreError = FirestoreStreamRetryPolicy.extractFirestoreException(error)
         if (firestoreError == null && error is CancellationException) {
             throw error
         }
@@ -267,11 +387,22 @@ class ChatViewModel(
         }
     }
 
-    private fun releaseSubmissionLock() {
-        submissionLock.set(false)
-        _uiState.update { state ->
-            if (state.isSending) state.copy(isSending = false) else state
+    private fun releaseSubmissionLock(token: Long) {
+        if (operationGate.releaseIfOwner(token)) {
+            _uiState.update { state ->
+                if (state.isSending || state.isGenerating) {
+                    state.copy(isSending = false, isGenerating = false)
+                } else {
+                    state
+                }
+            }
         }
+    }
+
+    private suspend fun awaitPendingPartialSave(conversationId: String?) {
+        if (conversationId == null) return
+        val pending = pendingPartialSavesByConversation[conversationId] ?: return
+        pending.join()
     }
 
     fun dismissSyncError() {
@@ -283,6 +414,9 @@ class ChatViewModel(
         cancelActiveGeneration()
         summarizationJob?.cancel()
         summarizationJob = null
+        pendingPartialSavesByConversation.values.forEach { it.cancel() }
+        pendingPartialSavesByConversation.clear()
+        pendingLocalConversationIds.clear()
         _uiState.update {
             it.copy(
                 isSending = false,
@@ -309,6 +443,7 @@ class ChatViewModel(
             try {
                 val result = cloud.deleteAllCloudData()
                 if (result.isSuccess) {
+                    pendingLocalConversationIds.clear()
                     activeConversationIdFlow.value = null
                     _uiState.update {
                         it.copy(
@@ -470,11 +605,19 @@ class ChatViewModel(
             if (wasActive) {
                 cancelActiveGeneration()
             }
+            awaitPendingPartialSave(conversationId)
             val result = repository.deleteConversation(conversationId)
             if (result.isFailure) {
-                reportStorageFailure(R.string.error_storage_delete_conversation, result.exceptionOrNull())
+                val err = result.exceptionOrNull()
+                val errRes = if (syncCapable != null && err != null && FirestoreReadFallback.isOfflineOrTimeoutError(err)) {
+                    R.string.error_cloud_delete_offline
+                } else {
+                    R.string.error_storage_delete_conversation
+                }
+                reportStorageFailure(errRes, err)
                 return@launch
             }
+            pendingLocalConversationIds.remove(conversationId)
             if (wasActive) {
                 activeConversationIdFlow.value = null
                 _uiState.update {
@@ -500,6 +643,7 @@ class ChatViewModel(
         val cleanKey = key.trim()
         val cleanValue = value.trim()
         if (cleanKey.isEmpty() || cleanValue.isEmpty()) return
+        if (!canAddOrUpdateMemoryFact(_uiState.value.memoryFacts, cleanKey)) return
         viewModelScope.launch {
             val result = repository.saveMemoryFact(
                 key = cleanKey,
@@ -595,7 +739,21 @@ class ChatViewModel(
         _uiState.update { it.copy(generationError = null) }
     }
 
+    /**
+     * Dismisses the notification opt-in bar after the user taps "Da" and completes or defers
+     * the system permission dialog, without recording an explicit opt-out refusal.
+     */
     fun dismissNotificationPrompt() {
+        _uiState.update { it.copy(showNotificationPromptBar = false) }
+    }
+
+    /**
+     * Records a persistent refusal when the user explicitly taps "Nu" on `NotificationOptInBar`,
+     * preventing automatic reappearance across restarts while remaining independent of Android's
+     * `POST_NOTIFICATIONS` permission state.
+     */
+    fun declineNotificationPrompt() {
+        appPreferences.markNotificationPromptDeclined()
         _uiState.update { it.copy(showNotificationPromptBar = false) }
     }
 
@@ -616,8 +774,8 @@ class ChatViewModel(
         val pendingDoc = snapshotState.attachedDocument
         if (rawText.isEmpty() && pendingDoc == null) return
 
-        // Synchronous atomic lock prevents rapid double-taps before the first suspension point.
-        if (!submissionLock.compareAndSet(false, true)) return
+        // Synchronous token-owned atomic lock prevents rapid double-taps and stale finally races.
+        val token = operationGate.tryAcquire() ?: return
 
         val effectiveUserText = rawText.ifEmpty {
             "Analizează documentul atașat și oferă un rezumat clar al punctelor principale."
@@ -634,10 +792,14 @@ class ChatViewModel(
         generationJob = viewModelScope.launch {
             try {
                 val existingConvId = activeConversationIdFlow.value
+                awaitPendingPartialSave(existingConvId)
+                if (!operationGate.isOwner(token)) return@launch
+
                 var createdNewConversation = false
                 val conversation = if (existingConvId == null) {
                     val derivedTitle = contextManager.deriveConversationTitle(effectiveUserText, pendingDoc)
                     val createdResult = repository.createConversation(derivedTitle)
+                    if (!operationGate.isOwner(token)) return@launch
                     if (createdResult.isFailure) {
                         reportStorageFailure(
                             R.string.error_storage_create_conversation,
@@ -646,9 +808,12 @@ class ChatViewModel(
                         return@launch
                     }
                     createdNewConversation = true
-                    createdResult.getOrThrow()
+                    createdResult.getOrThrow().also { created ->
+                        pendingLocalConversationIds.add(created.id)
+                    }
                 } else {
                     val existingResult = repository.getConversation(existingConvId)
+                    if (!operationGate.isOwner(token)) return@launch
                     if (existingResult.isFailure) {
                         reportStorageFailure(
                             R.string.error_storage_read_conversation,
@@ -670,6 +835,7 @@ class ChatViewModel(
                     emptyList()
                 } else {
                     val historyResult = repository.getMessagesSnapshot(conversationId)
+                    if (!operationGate.isOwner(token)) return@launch
                     if (historyResult.isFailure) {
                         reportStorageFailure(
                             R.string.error_storage_read_history,
@@ -681,8 +847,10 @@ class ChatViewModel(
                 }
 
                 val memoryFactsResult = repository.getMemoryFactsSnapshot()
+                if (!operationGate.isOwner(token)) return@launch
                 if (memoryFactsResult.isFailure) {
                     if (createdNewConversation) {
+                        pendingLocalConversationIds.remove(conversationId)
                         runCatching { repository.deleteConversation(conversationId) }
                     }
                     reportStorageFailure(
@@ -704,8 +872,10 @@ class ChatViewModel(
                     createdAt = System.currentTimeMillis()
                 )
                 val saveUserResult = repository.saveMessage(userMessage)
+                if (!operationGate.isOwner(token)) return@launch
                 if (saveUserResult.isFailure) {
                     if (createdNewConversation) {
+                        pendingLocalConversationIds.remove(conversationId)
                         runCatching { repository.deleteConversation(conversationId) }
                     }
                     // Keep inputText and attachedDocument intact so user draft is never lost!
@@ -724,6 +894,7 @@ class ChatViewModel(
                 val requestCount = appPreferences.incrementAndGetRequestCount()
                 val shouldPromptNotifications = requestCount > 0 &&
                     requestCount % 10 == 0 &&
+                    !appPreferences.hasDeclinedNotificationPrompt() &&
                     !hasNotificationPermissionProvider()
 
                 val plannedStages = ThinkingStagePlanner.planStages(
@@ -734,21 +905,25 @@ class ChatViewModel(
                 )
 
                 _uiState.update {
-                    it.copy(
-                        activeConversationId = conversation.id,
-                        activeConversationTitle = if (createdNewConversation) conversation.title else it.activeConversationTitle,
-                        activeConversationSummary = if (createdNewConversation) conversation.summaryMemory else it.activeConversationSummary,
-                        inputText = if (overridePrompt == null) "" else it.inputText,
-                        attachedDocument = null,
-                        documentError = null,
-                        generationError = null,
-                        isSending = false,
-                        isGenerating = true,
-                        streamingText = "",
-                        streamingGrounding = null,
-                        thinkingStages = plannedStages,
-                        showNotificationPromptBar = it.showNotificationPromptBar || shouldPromptNotifications
-                    )
+                    if (!operationGate.isOwner(token)) {
+                        it
+                    } else {
+                        it.copy(
+                            activeConversationId = conversation.id,
+                            activeConversationTitle = if (createdNewConversation) conversation.title else it.activeConversationTitle,
+                            activeConversationSummary = if (createdNewConversation) conversation.summaryMemory else it.activeConversationSummary,
+                            inputText = if (overridePrompt == null) "" else it.inputText,
+                            attachedDocument = null,
+                            documentError = null,
+                            generationError = null,
+                            isSending = false,
+                            isGenerating = true,
+                            streamingText = "",
+                            streamingGrounding = null,
+                            thinkingStages = plannedStages,
+                            showNotificationPromptBar = it.showNotificationPromptBar || shouldPromptNotifications
+                        )
+                    }
                 }
 
                 val contextWindow = contextManager.buildContextWindow(
@@ -761,6 +936,7 @@ class ChatViewModel(
                 )
 
                 streamAssistantReply(
+                    token = token,
                     conversationId = conversationId,
                     referenceContext = contextWindow.untrustedReferenceContext,
                     includeDeveloperIntroQuestion = contextWindow.includeDeveloperIntroQuestion,
@@ -768,7 +944,7 @@ class ChatViewModel(
                     prompt = contextWindow.currentPrompt
                 )
             } finally {
-                releaseSubmissionLock()
+                releaseSubmissionLock(token)
             }
         }
     }
@@ -778,13 +954,17 @@ class ChatViewModel(
         if (snapshotState.isGenerating || snapshotState.isSending) return
         val conversationId = activeConversationIdFlow.value ?: return
 
-        if (!submissionLock.compareAndSet(false, true)) return
+        val token = operationGate.tryAcquire() ?: return
 
         _uiState.update { it.copy(isSending = true, syncError = null) }
 
         generationJob = viewModelScope.launch {
             try {
+                awaitPendingPartialSave(conversationId)
+                if (!operationGate.isOwner(token)) return@launch
+
                 val snapshotResult = repository.getMessagesSnapshot(conversationId)
+                if (!operationGate.isOwner(token)) return@launch
                 if (snapshotResult.isFailure) {
                     reportStorageFailure(
                         R.string.error_storage_read_history,
@@ -796,6 +976,7 @@ class ChatViewModel(
                 val lastMessage = snapshot.lastOrNull()
                 if (lastMessage != null && lastMessage.isError) {
                     val delRes = repository.deleteMessage(conversationId, lastMessage.id)
+                    if (!operationGate.isOwner(token)) return@launch
                     if (delRes.isFailure) {
                         reportStorageFailure(
                             R.string.error_storage_delete_message,
@@ -806,6 +987,7 @@ class ChatViewModel(
                 }
 
                 val cleanResult = repository.getMessagesSnapshot(conversationId)
+                if (!operationGate.isOwner(token)) return@launch
                 if (cleanResult.isFailure) {
                     reportStorageFailure(
                         R.string.error_storage_read_history,
@@ -816,7 +998,9 @@ class ChatViewModel(
                 val cleanMessages = cleanResult.getOrThrow()
                 val lastUserIndex = cleanMessages.indexOfLast { it.role == MessageRole.USER }
                 if (lastUserIndex < 0) {
-                    _uiState.update { it.copy(generationError = null) }
+                    _uiState.update {
+                        if (operationGate.isOwner(token)) it.copy(generationError = null) else it
+                    }
                     return@launch
                 }
 
@@ -824,6 +1008,7 @@ class ChatViewModel(
                 for (i in (lastUserIndex + 1) until cleanMessages.size) {
                     val removedId = cleanMessages[i].id
                     val delRes = repository.deleteMessage(conversationId, removedId)
+                    if (!operationGate.isOwner(token)) return@launch
                     if (delRes.isFailure) {
                         reportStorageFailure(
                             R.string.error_storage_delete_message,
@@ -838,6 +1023,7 @@ class ChatViewModel(
                 val priorMessages = cleanMessages.subList(0, lastUserIndex)
 
                 val convResult = repository.getConversation(conversationId)
+                if (!operationGate.isOwner(token)) return@launch
                 if (convResult.isFailure) {
                     reportStorageFailure(
                         R.string.error_storage_read_conversation,
@@ -852,6 +1038,7 @@ class ChatViewModel(
                 }
 
                 val factsResult = repository.getMemoryFactsSnapshot()
+                if (!operationGate.isOwner(token)) return@launch
                 if (factsResult.isFailure) {
                     reportStorageFailure(
                         R.string.error_storage_read_memory,
@@ -862,51 +1049,73 @@ class ChatViewModel(
                 val memoryFacts = factsResult.getOrThrow()
                 val shouldIncludeDevIntro = !appPreferences.hasShownDeveloperIntroPrompt()
 
-                val prompt = contextManager.buildPromptForMessage(
-                    userText = targetUserMsg.content,
-                    attachmentName = targetUserMsg.attachmentName,
-                    attachmentFormatLabel = targetUserMsg.attachmentFormat?.label,
-                    attachmentContent = targetUserMsg.attachmentContent
-                )
+                val attachedDoc = if (
+                    targetUserMsg.attachmentName != null &&
+                    targetUserMsg.attachmentFormat != null &&
+                    targetUserMsg.attachmentContent != null
+                ) {
+                    com.example.domain.model.AttachedDocument(
+                        id = targetUserMsg.id,
+                        fileName = targetUserMsg.attachmentName,
+                        mimeType = when (targetUserMsg.attachmentFormat) {
+                            com.example.domain.model.DocumentFormat.PDF -> "application/pdf"
+                            com.example.domain.model.DocumentFormat.TXT -> "text/plain"
+                            com.example.domain.model.DocumentFormat.MARKDOWN -> "text/markdown"
+                            com.example.domain.model.DocumentFormat.DOCX ->
+                                "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                        },
+                        format = targetUserMsg.attachmentFormat,
+                        extractedText = targetUserMsg.attachmentContent,
+                        charCount = targetUserMsg.attachmentContent.length,
+                        wasTruncated = false
+                    )
+                } else {
+                    null
+                }
 
                 val contextWindow = contextManager.buildContextWindow(
                     conversation = conversation,
                     messages = priorMessages,
                     memoryFacts = memoryFacts,
                     pendingUserText = targetUserMsg.content,
-                    pendingDocument = null,
+                    pendingDocument = attachedDoc,
                     includeDeveloperIntroQuestion = shouldIncludeDevIntro
                 )
 
                 val plannedStages = ThinkingStagePlanner.planStages(
                     userPrompt = targetUserMsg.content,
-                    attachedDocument = null,
+                    attachedDocument = attachedDoc,
                     hasContextMemory = memoryFacts.isNotEmpty() || priorMessages.size >= 4,
                     hasAttachment = targetUserMsg.attachmentName != null,
                     webSearchAvailable = aiProvider.supportsWebSearch
                 )
 
                 _uiState.update {
-                    it.copy(
-                        generationError = null,
-                        isSending = false,
-                        isGenerating = true,
-                        streamingText = "",
-                        streamingGrounding = null,
-                        sessionGroundingByMessageId = it.sessionGroundingByMessageId - removedMessageIds.toSet(),
-                        thinkingStages = plannedStages
-                    )
+                    if (!operationGate.isOwner(token)) {
+                        it
+                    } else {
+                        it.copy(
+                            generationError = null,
+                            isSending = false,
+                            isGenerating = true,
+                            streamingText = "",
+                            streamingGrounding = null,
+                            sessionGroundingByMessageId = it.sessionGroundingByMessageId - removedMessageIds.toSet(),
+                            thinkingStages = plannedStages
+                        )
+                    }
                 }
 
                 streamAssistantReply(
+                    token = token,
                     conversationId = conversationId,
                     referenceContext = contextWindow.untrustedReferenceContext,
                     includeDeveloperIntroQuestion = contextWindow.includeDeveloperIntroQuestion,
                     history = contextWindow.history,
-                    prompt = prompt
+                    prompt = contextWindow.currentPrompt
                 )
             } finally {
-                releaseSubmissionLock()
+                releaseSubmissionLock(token)
             }
         }
     }
@@ -925,7 +1134,9 @@ class ChatViewModel(
                     )
                 }
             }
-            viewModelScope.launch {
+            val previousSaveJob = pendingPartialSavesByConversation[conversationId]
+            val saveJob = viewModelScope.launch {
+                previousSaveJob?.join()
                 val res = repository.saveMessage(
                     ChatMessage(
                         id = messageId,
@@ -938,6 +1149,10 @@ class ChatViewModel(
                 if (res.isFailure) {
                     reportStorageFailure(R.string.error_storage_save_reply, res.exceptionOrNull())
                 }
+            }
+            pendingPartialSavesByConversation[conversationId] = saveJob
+            saveJob.invokeOnCompletion {
+                pendingPartialSavesByConversation.remove(conversationId, saveJob)
             }
         }
         _uiState.update {
@@ -952,12 +1167,13 @@ class ChatViewModel(
     }
 
     private fun cancelActiveGeneration() {
+        operationGate.forceInvalidate()
         generationJob?.cancel()
         generationJob = null
-        submissionLock.set(false)
     }
 
     private suspend fun streamAssistantReply(
+        token: Long,
         conversationId: String,
         referenceContext: String?,
         includeDeveloperIntroQuestion: Boolean,
@@ -966,6 +1182,7 @@ class ChatViewModel(
     ) {
         try {
             var completedText: String? = null
+            var latestAccumulated = ""
             var latestGrounding: WebGroundingInfo? = null
             val explicitWebSearch = ThinkingStagePlanner.requiresExplicitWebSearch(prompt)
 
@@ -975,12 +1192,14 @@ class ChatViewModel(
                 userPrompt = prompt,
                 includeDeveloperIntroQuestion = includeDeveloperIntroQuestion && !explicitWebSearch
             ).collect { event ->
+                if (!operationGate.isOwner(token)) return@collect
                 when (event) {
                     is AiStreamEvent.Delta -> {
+                        latestAccumulated = event.accumulatedText
                         latestGrounding = GroundingMetadataMerger.merge(latestGrounding, event.grounding)
                         val currentGrounding = latestGrounding
                         _uiState.update { state ->
-                            if (state.activeConversationId == conversationId) {
+                            if (operationGate.isOwner(token) && state.activeConversationId == conversationId) {
                                 state.copy(
                                     streamingText = event.accumulatedText,
                                     streamingGrounding = currentGrounding
@@ -997,7 +1216,9 @@ class ChatViewModel(
                 }
             }
 
-            val rawFinal = (completedText ?: _uiState.value.streamingText).trim()
+            if (!operationGate.isOwner(token)) return
+
+            val rawFinal = (completedText ?: latestAccumulated).trim()
             val finalGrounding = latestGrounding
             val usedWebSearch = explicitWebSearch || (finalGrounding?.hasUsedWebSearch == true)
             // Never append extra text (including DEVELOPER_INTRO_QUESTION) to web-search responses.
@@ -1026,6 +1247,7 @@ class ChatViewModel(
                         createdAt = System.currentTimeMillis()
                     )
                 )
+                if (!operationGate.isOwner(token)) return
                 if (saveReplyResult.isFailure) {
                     reportStorageFailure(R.string.error_storage_save_reply, saveReplyResult.exceptionOrNull())
                 } else {
@@ -1044,28 +1266,34 @@ class ChatViewModel(
                 }
             }
             _uiState.update { state ->
-                state.copy(
-                    isSending = false,
-                    isGenerating = false,
-                    streamingText = "",
-                    streamingGrounding = null,
-                    sessionGroundingByMessageId = if (savedGroundingEntry != null) {
-                        state.sessionGroundingByMessageId + savedGroundingEntry
-                    } else {
-                        state.sessionGroundingByMessageId
-                    },
-                    thinkingStages = emptyList(),
-                    generationError = null
-                )
+                if (!operationGate.isOwner(token)) {
+                    state
+                } else {
+                    state.copy(
+                        isSending = false,
+                        isGenerating = false,
+                        streamingText = "",
+                        streamingGrounding = null,
+                        sessionGroundingByMessageId = if (savedGroundingEntry != null) {
+                            state.sessionGroundingByMessageId + savedGroundingEntry
+                        } else {
+                            state.sessionGroundingByMessageId
+                        },
+                        thinkingStages = emptyList(),
+                        generationError = null
+                    )
+                }
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: AiProviderException) {
+            if (!operationGate.isOwner(token)) return
             errorLogger("AI provider error (${LogRedactor.summarizeThrowable(e)})")
-            handleGenerationFailure(conversationId, e.message)
+            handleGenerationFailure(token, conversationId, e.message)
         } catch (e: Exception) {
+            if (!operationGate.isOwner(token)) return
             errorLogger("Unexpected generation error (${LogRedactor.summarizeThrowable(e)})")
-            handleGenerationFailure(conversationId, stringResolver(R.string.error_generic))
+            handleGenerationFailure(token, conversationId, stringResolver(R.string.error_generic))
         }
     }
 
@@ -1134,7 +1362,12 @@ class ChatViewModel(
         }
     }
 
-    private suspend fun handleGenerationFailure(conversationId: String, errorMessage: String) {
+    private suspend fun handleGenerationFailure(
+        token: Long,
+        conversationId: String,
+        errorMessage: String
+    ) {
+        if (!operationGate.isOwner(token)) return
         val saveErrRes = repository.saveMessage(
             ChatMessage(
                 id = UUID.randomUUID().toString(),
@@ -1145,18 +1378,23 @@ class ChatViewModel(
                 isError = true
             )
         )
+        if (!operationGate.isOwner(token)) return
         if (saveErrRes.isFailure) {
             reportStorageFailure(R.string.error_storage_save_reply, saveErrRes.exceptionOrNull())
         }
-        _uiState.update {
-            it.copy(
-                isSending = false,
-                isGenerating = false,
-                streamingText = "",
-                streamingGrounding = null,
-                thinkingStages = emptyList(),
-                generationError = errorMessage
-            )
+        _uiState.update { state ->
+            if (!operationGate.isOwner(token)) {
+                state
+            } else {
+                state.copy(
+                    isSending = false,
+                    isGenerating = false,
+                    streamingText = "",
+                    streamingGrounding = null,
+                    thinkingStages = emptyList(),
+                    generationError = errorMessage
+                )
+            }
         }
     }
 }

@@ -63,6 +63,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.example.data.memory.PromptSecurityFormatter
 import com.example.R
 import com.example.data.local.StartupDestination
 import com.example.domain.model.Conversation
@@ -224,11 +225,23 @@ fun AboutMemoryDialog(
     onDeleteMemoryFact: (factId: String) -> Unit,
     onRefreshSummary: () -> Unit,
     onClearSummary: () -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    isSignedIn: Boolean = false
 ) {
     BackHandler(onBack = onDismiss)
     var factKey by remember { mutableStateOf("") }
     var factValue by remember { mutableStateOf("") }
+
+    val maxFacts = PromptSecurityFormatter.MAX_MEMORY_FACTS
+    val trimmedKey = factKey.trim()
+    val trimmedValue = factValue.trim()
+    val replacesExistingFact = remember(memoryFacts, trimmedKey) {
+        trimmedKey.isNotEmpty() && memoryFacts.any { it.key.trim().equals(trimmedKey, ignoreCase = true) }
+    }
+    val isAtOrOverLimit = memoryFacts.size >= maxFacts
+    val canSubmitFact = trimmedKey.isNotEmpty() &&
+        trimmedValue.isNotEmpty() &&
+        (!isAtOrOverLimit || replacesExistingFact)
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -249,10 +262,40 @@ fun AboutMemoryDialog(
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 // Long-term memory facts section
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = stringResource(R.string.memory_facts_section_title),
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = QelionBlueBright
+                    )
+                    Text(
+                        text = stringResource(R.string.memory_facts_counter, memoryFacts.size, maxFacts),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (isAtOrOverLimit) QelionErrorRed else QelionTextSecondary,
+                        modifier = Modifier.testTag("memory_facts_counter_text")
+                    )
+                }
+
                 Text(
-                    text = stringResource(R.string.memory_facts_section_title),
-                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                    color = QelionBlueBright
+                    text = when {
+                        memoryFacts.size > maxFacts -> stringResource(
+                            R.string.memory_facts_limit_exceeded,
+                            memoryFacts.size,
+                            maxFacts
+                        )
+                        memoryFacts.size == maxFacts -> stringResource(
+                            R.string.memory_facts_limit_reached,
+                            maxFacts
+                        )
+                        else -> stringResource(R.string.memory_facts_limit_info, maxFacts)
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (isAtOrOverLimit) QelionErrorRed else QelionTextSecondary,
+                    modifier = Modifier.testTag("memory_facts_limit_notice")
                 )
 
                 if (memoryFacts.isEmpty()) {
@@ -361,7 +404,7 @@ fun AboutMemoryDialog(
                             factKey = ""
                             factValue = ""
                         },
-                        enabled = factKey.trim().isNotEmpty() && factValue.trim().isNotEmpty(),
+                        enabled = canSubmitFact,
                         colors = ButtonDefaults.buttonColors(
                             containerColor = QelionBlueContainer,
                             contentColor = QelionBlueBright
@@ -376,7 +419,11 @@ fun AboutMemoryDialog(
                             modifier = Modifier.size(16.dp)
                         )
                         Spacer(modifier = Modifier.size(6.dp))
-                        Text(stringResource(R.string.memory_fact_add))
+                        Text(
+                            stringResource(
+                                if (replacesExistingFact) R.string.memory_fact_update else R.string.memory_fact_add
+                            )
+                        )
                     }
                 }
 
@@ -463,7 +510,9 @@ fun AboutMemoryDialog(
                 )
                 InfoRow(
                     label = stringResource(R.string.about_storage_label),
-                    value = stringResource(R.string.about_storage_value)
+                    value = stringResource(
+                        if (isSignedIn) R.string.about_storage_value_cloud else R.string.about_storage_value_local
+                    )
                 )
                 InfoRow(
                     label = stringResource(R.string.about_formats_label),

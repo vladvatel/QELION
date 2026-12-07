@@ -1,14 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
    Reguli de backup automat pentru Android 11 și versiuni anterioare (API < 31).
-   Permite exclusiv preferințele de interfață non-sensibile (qelion_preferences.xml).
-   Bazele de date locale (Room, cache Firestore), fișierele, token-urile Firebase Auth
-   și secretele App Check sunt excluse explicit.
+   Modul allowlist strict (<include> fără domenii suplimentare): permite exclusiv
+   preferințele de interfață non-sensibile (qelion_preferences.xml). Orice altă resursă
+   (baze de date Room, cache Firestore, fișiere, stocare externă, root, token-uri
+   Firebase Auth și secrete App Check) este exclusă implicit de Android Auto Backup.
 -->
 <full-backup-content>
     <include domain="sharedpref" path="qelion_preferences.xml" />
-    <exclude domain="database" path="." />
-    <exclude domain="file" path="." />
-    <exclude domain="external" path="." />
-    <exclude domain="root" path="." />
 </full-backup-content>

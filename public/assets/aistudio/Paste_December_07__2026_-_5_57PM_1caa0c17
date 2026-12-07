@@ -1,0 +1,741 @@
+# QELION – Audit tehnic aprofundat și remedierea problemelor identificate
+
+Analizează repository-ul QELION existent și aplică direct în cod toate remedierile și îmbunătățirile tehnice prezentate mai jos.
+
+Repository GitHub:
+https://github.com/vladvatel/QELION
+
+Lucrează pe proiectul existent. Nu construi o aplicație nouă și nu rescrie arhitectura de la zero.
+
+## REGULI OBLIGATORII PENTRU MODIFICĂRI
+
+1. Păstrează arhitectura actuală Kotlin, Jetpack Compose, Room, Firebase Authentication, Cloud Firestore și Firebase AI Logic.
+2. Păstrează funcționalitățile existente și comportamentul corect al aplicației.
+3. Modifică punctual codul, fără refactorizări masive care nu sunt necesare.
+4. Nu elimina mecanismele de securitate existente: redactarea PII din loguri, protecția împotriva prompt injection, limitele de extragere a documentelor, protecția ZIP-bomb și protecția XXE.
+5. Păstrează numele simbolurilor publice și compatibilitatea cu implementările existente, dacă schimbarea lor nu este absolut necesară.
+6. Nu introduce dependențe suplimentare sau servicii externe fără justificare.
+7. Nu modifica regulile Firestore pentru a permite operațiuni suplimentare fără să demonstrezi necesitatea acestora prin teste.
+8. Nu modifica funcționalități care nu au legătură cu cerințele de mai jos.
+9. Adaugă sau actualizează teste automate pentru fiecare remediere importantă.
+10. Nu considera o modificare finalizată doar pentru că nu mai există erori evidente în cod. Verifică efectiv comportamentul și rezultatele testelor.
+
+### Compatibilitate obligatorie cu Google AI Studio
+
+NU modifica și NU elimina:
+- Blocul `signingConfigs` din `app/build.gradle.kts`.
+- Atribuirile `signingConfig` din `buildTypes.debug` și `buildTypes.release`.
+- Compatibilitatea compilării când `app/google-services.json` lipsește.
+- `googleServices.missing.passthrough=true`.
+- `resValue("string", "default_web_client_id", "")` pentru proiectele fără `google-services.json`.
+
+Nu modifica identificatorul `applicationId` în această intervenție.
+
+---
+
+# 1. AUTENTIFICARE ȘI CICLUL DE VIAȚĂ AL SESIUNILOR
+
+Fișiere:
+- `MainActivity.kt`
+- `ChatViewModel.kt`
+- `GoogleAuthHelper.kt`
+
+## 1.1. Reutilizarea instanțelor ChatViewModel după delogare
+
+Există o problemă potențială în gestionarea ciclului de viață al instanțelor `ChatViewModel`.
+
+În `MainActivity.kt` se utilizează:
+
+`viewModel(key = sessionKey, ...)`
+
+unde `sessionKey` este UID-ul utilizatorului sau `"guest"`.
+
+La delogare, `prepareForSignOut()` setează `isSigningOut = true`. Dacă utilizatorul se reconectează ulterior cu același cont Google, poate fi reutilizată vechea instanță din ViewModelStore, care are deja această proprietate activată.
+
+În plus, instanța guest poate rămâne în ViewModelStore și poate continua să colecteze fluxuri Room după autentificare.
+
+**Remediere:**
+
+- Asigură o instanță ChatViewModel nouă pentru fiecare sesiune de autentificare.
+- Gestionează explicit proprietarul `ViewModelStore` pentru sesiunea curentă.
+- Curăță efectiv instanțele și colectorii sesiunilor precedente la schimbarea contului.
+- Evită acumularea instanțelor vechi în ViewModelStore.
+- Asigură-te că autentificarea, delogarea și reconectarea cu același cont funcționează corect.
+- Nu te limita la adăugarea unui contor în cheia ViewModel dacă instanțele anterioare continuă să existe și să colecteze fluxuri.
+
+Păstrează `prepareForSignOut()` și logica de curățare necesară, dar elimină posibilitatea reutilizării unei instanțe într-o sesiune nouă.
+
+## 1.2. Concurența dintre autentificarea automată și cea manuală
+
+În `MainActivity.kt`, `attemptAutoSignIn()` poate fi executată simultan cu acțiunea utilizatorului de autentificare manuală.
+
+Remediază această situație astfel încât:
+- Să existe o singură operațiune de autentificare activă.
+- Apăsarea butonului de autentificare să poată anula sau prelua controlul asupra autentificării automate.
+- Indicatorul `isSigningIn` să reflecte corect operațiunea efectivă.
+- Să nu existe două fluxuri Google Sign-In concurente.
+
+## 1.3. Contextul utilizat de Credential Manager
+
+În `GoogleAuthHelper.kt`, în metoda `attemptAutoSignIn()`, înlocuiește fallback-ul:
+
+`context.findActivity() ?: context`
+
+cu o verificare explicită a activității.
+
+Dacă nu există un `Activity` valid:
+- Apelează `onUnauthenticated()`.
+- Nu porni operațiunea Credential Manager cu un context generic.
+
+Păstrează tratarea corectă a anulării și a erorilor de autentificare.
+
+---
+
+# 2. CONCURENȚĂ ȘI GESTIONAREA TRIMITERII MESAJELOR
+
+Fișier:
+`app/src/main/java/com/example/ui/chat/ChatViewModel.kt`
+
+## 2.1. Race condition în submissionLock
+
+În prezent, `cancelActiveGeneration()` anulează `generationJob` și eliberează imediat `submissionLock`.
+
+Însă blocul `finally { releaseSubmissionLock() }` al corutinei anulate poate rula ulterior și poate elibera lock-ul unei operațiuni noi.
+
+Aceasta poate produce comportamente incorecte la succesiunea rapidă:
+
+- Stop Generation.
+- Trimitere mesaj nou.
+- Reîncercare.
+- Schimbare conversație.
+
+**Remediere:**
+
+Introdu un mecanism de identificare unică a fiecărei operațiuni de generare, folosind un token sau un identificator echivalent.
+
+Reguli:
+- Fiecare trimitere primește propriul identificator.
+- Numai operațiunea care deține lock-ul îl poate elibera.
+- Un `finally` întârziat nu poate modifica starea unei trimiteri ulterioare.
+- `isSending` și `isGenerating` trebuie actualizate numai de operațiunea corespunzătoare.
+- Anularea unei generări nu trebuie să permită pierderea sau amestecarea mesajelor.
+
+În `stopGeneration()`, ordonează determinist salvarea răspunsului parțial înainte de a permite o operațiune nouă asupra aceleiași conversații.
+
+Păstrează posibilitatea utilizatorului de a opri generarea fără să piardă textul deja primit.
+
+## Teste obligatorii
+
+- Stop urmat imediat de Send.
+- Stop urmat de Retry.
+- Schimbarea conversației în timpul generării.
+- Două apăsări rapide pe Send.
+- Anularea corutinei vechi în timp ce o cerere nouă este activă.
+- Salvarea corectă a răspunsului parțial.
+
+---
+
+# 3. RECONSTRUIREA FLUXURILOR FIRESTORE DUPĂ ERORI
+
+Fișier:
+`app/src/main/java/com/example/ui/chat/ChatViewModel.kt`
+
+În prezent, fluxurile:
+
+- `observeConversations()`
+- `observeMessages()`
+- `observeMemoryFacts()`
+
+folosesc `.catch { handleRepositoryFlowError(error) }`.
+
+O eroare poate termina definitiv fluxul, iar colectarea nu mai reîncepe automat.
+
+**Remediere:**
+
+Folosește `retryWhen` sau un mecanism echivalent de reconectare pentru erorile tranzitorii Firestore.
+
+Cerințe:
+- Backoff progresiv și limitat.
+- Tratarea corectă a `UNAVAILABLE` și `DEADLINE_EXCEEDED`.
+- Anularea imediată la schimbarea contului sau a conversației.
+- Nu reîncerca erori permanente precum `PERMISSION_DENIED` la infinit.
+- Păstrează raportarea vizibilă a erorilor.
+- Fluxurile trebuie să poată reveni după restabilirea conexiunii.
+
+### Conversație activă ștearsă de pe alt dispozitiv
+
+Dacă o conversație activă nu mai există în lista confirmată de server, resetează corect starea conversației:
+
+- `activeConversationId`
+- `activeConversationTitle`
+- `activeConversationSummary`
+- `messages`
+- `streamingText`
+- `streamingGrounding`
+- stările de generare
+
+Nu reseta conversația numai pentru că lipsește dintr-un snapshot cache posibil incomplet. Folosește o confirmare autoritativă a serverului.
+
+---
+
+# 4. FIRESTORE – MIGRARE, SCRIERE ȘI ȘTERGERE
+
+Fișier:
+`app/src/main/java/com/example/data/repository/FirestoreConversationRepository.kt`
+
+## 4.1. Optimizarea migrării Room → Firestore
+
+În `migrateLocalRoomRecords()` există apeluri individuale:
+
+`msgRef.get(Source.SERVER).await()`
+
+pentru fiecare mesaj.
+
+Acest mecanism N+1 poate genera un număr mare de operațiuni de rețea și poate depăși limita actuală de 20 de secunde.
+
+**Remediere:**
+
+- Citește eficient conversațiile existente de pe server.
+- Pentru fiecare conversație, verifică mesajele existente în pagini, nu prin interogări individuale pentru fiecare mesaj.
+- Folosește identificatori/document ID pentru a diferenția mesajele deja încărcate.
+- Utilizează batch-uri pentru scrierea mesajelor lipsă.
+- Păstrează datele existente pe server; nu le suprascrie inutil.
+- Așteaptă confirmarea efectivă a scrierilor.
+- Folosește timeout-uri rezonabile pe operațiuni sau loturi, nu un singur timeout prea scurt pentru întreaga migrare.
+
+**Foarte important:** `LocalMigrationCoordinator` trebuie să păstreze garanția actuală: Room nu se golește decât după confirmarea tuturor operațiunilor de migrare.
+
+Dacă un singur lot eșuează, datele locale trebuie să rămână intacte.
+
+## 4.2. Ștergerea unei conversații – prevenirea documentelor orfane
+
+Corectează metoda:
+
+`deleteConversation(conversationId: String)`
+
+Elimină utilizarea unui cache incomplet pentru a decide ce mesaje trebuie șterse.
+
+Comportamentul obligatoriu:
+
+1. Verifică UID-ul activ.
+2. Citește mesajele direct din `Source.SERVER`.
+3. Folosește paginare, cu loturi de maximum 400 de mesaje.
+4. Șterge fiecare lot cu `WriteBatch`.
+5. Așteaptă confirmarea fiecărui `batch.commit()`.
+6. Verifică din nou subcolecția până când nu mai există mesaje.
+7. Abia apoi șterge documentul conversației.
+8. Confirmă ștergerea documentului părinte.
+
+Dacă operațiunea nu poate fi efectuată din cauza lipsei conexiunii sau a unei erori Firestore, returnează `Result.failure()`.
+
+Nu raporta succes înainte de confirmarea serverului.
+
+Păstrează operațiunea sigură la reîncercare. Nu utiliza un singur batch pentru un număr nelimitat de mesaje.
+
+## 4.3. Ștergerea tuturor datelor cloud
+
+Verifică și metoda:
+
+`deleteAllCloudData()`
+
+Există un timeout global de 25 de secunde și operațiuni secvențiale care pot eșua pentru conturi cu multe conversații.
+
+Optimizează această operațiune:
+- Enumeră conversațiile în pagini.
+- Enumeră mesajele fiecărei conversații în pagini.
+- Șterge mesajele în loturi confirmate.
+- Șterge conversațiile după subcolecțiile lor.
+- Șterge faptele de memorie.
+- Șterge profilul Firestore la final.
+- Evită încărcarea integrală a unor colecții mari în memorie.
+- Folosește timeout-uri per etapă și lot.
+- Utilizează paralelizare controlată numai dacă păstrează ordinea și consistența datelor.
+
+Nu raporta ștergerea completă dacă au rămas documente neșterse.
+
+**Atenție:** această metodă rămâne o operațiune de ștergere a datelor Firestore, nu o operațiune de ștergere a contului Firebase Authentication. Fluxul de ștergere a contului va fi tratat separat.
+
+## 4.4. Consistența createConversation() + saveMessage()
+
+Verifică posibilitatea unei condiții de concurență atunci când o conversație nouă este creată și primul mesaj este scris imediat după aceasta.
+
+Asigură-te că:
+- Documentul conversației există atunci când mesajul este validat de regulile Firestore.
+- Mesajul nu este respins din cauza ordinii operațiunilor.
+- Funcționarea offline rămâne disponibilă acolo unde este posibil.
+
+Testează explicit secvența de creare a conversației și salvare imediată a primului mesaj, inclusiv în emulatorul Firestore.
+
+Nu modifica `firestore.rules` cu `existsAfter()` decât dacă folosești efectiv o operațiune atomică ce creează părintele și copilul în același batch și testele demonstrează necesitatea modificării.
+
+## 4.5. Ordinea deterministă a mesajelor
+
+Mesajele create în aceeași milisecundă pot avea același `clientCreatedAt`.
+
+Introdu un criteriu secundar stabil de ordonare, de preferat ID-ul documentului, atât pentru Firestore, cât și pentru Room.
+
+Nu modifica artificial marcajele temporale dacă o ordonare deterministă rezolvă problema.
+
+---
+
+# 5. INDICATORUL DE SINCRONIZARE FIRESTORE
+
+Fișiere:
+- `FirestoreConversationRepository.kt`
+- `ChatViewModel.kt`
+
+Corectează raportarea stării `CloudSyncStatus`.
+
+În implementarea actuală, `observeConversations()` poate seta `SYNCED` fără să verifice dacă snapshot-ul provine de la server și dacă există scrieri în așteptare.
+
+De asemenea, `enqueueWriteTask()` poate raporta sincronizarea completă după confirmarea unei singure scrieri, chiar dacă alte scrieri sunt încă în curs.
+
+## Implementare solicitată
+
+Utilizează metadatele Firestore:
+
+- `SnapshotMetadata.isFromCache`
+- `SnapshotMetadata.hasPendingWrites`
+
+Consultă documentația:
+https://firebase.google.com/docs/reference/android/com/google/firebase/firestore/SnapshotMetadata
+
+https://firebase.google.com/docs/firestore/query-data/listen
+
+Activează observarea modificărilor de metadate, dacă este necesar, pentru ca actualizarea stării să nu depindă exclusiv de schimbarea conținutului documentelor.
+
+Introdu și o evidență corectă a operațiunilor de scriere în așteptare.
+
+Reguli:
+
+1. O scriere nouă activează `SYNCING`.
+2. Un snapshot exclusiv din cache nu activează `SYNCED`.
+3. `hasPendingWrites == true` împiedică afișarea stării `SYNCED`.
+4. O singură scriere finalizată nu marchează tot sistemul sincronizat când mai există alte operațiuni.
+5. O eroare de scriere trebuie să fie raportată.
+6. Confirmarea sincronizării trebuie să provină de la server.
+7. Numărul operațiunilor în așteptare nu trebuie să devină negativ.
+8. Fiecare operațiune trebuie să fie contabilizată exact o singură dată la finalizare.
+9. Callback-urile întârziate ale unui cont anterior nu trebuie să modifice starea sesiunii curente.
+10. Modul fără cont trebuie să păstreze `LOCAL_ONLY`.
+
+Nu elimina stările existente și nu introduce stări artificiale.
+
+---
+
+# 6. CASCADA DE MODELE IA ȘI TIMEOUT-URI
+
+Fișier:
+`app/src/main/java/com/example/data/ai/AiProvider.kt`
+
+Examinează:
+- `MODEL_CASCADE`
+- `SUMMARY_MODEL_IDS`
+- `selectCandidatesForRequest()`
+- `buildExecutionPlan()`
+- `StreamCascadeExecutor`
+- `getModelForRequest()`
+- `getSummaryModel()`
+- `isCascadableFailure()`
+
+## 6.1. Compatibilitatea modelelor
+
+Verifică identificatorii tuturor modelelor în catalogul oficial Firebase AI Logic:
+
+https://firebase.google.com/docs/ai-logic/models
+
+https://firebase.google.com/docs/ai-logic/faq-and-troubleshooting
+
+Proiectul utilizează Firebase AI Logic prin backend-ul configurat în aplicație. Verifică furnizorul efectiv și nu presupune că orice model disponibil prin Gemini Developer API este disponibil automat prin orice backend Firebase.
+
+Remedieri:
+
+- Elimină modelele Gemma incompatibile cu configurația actuală.
+- Elimină identificatorii inexistenți, retrași sau incompatibili.
+- Verifică în mod special `gemini-3-flash-preview`.
+- Verifică toate modelele din `SUMMARY_MODEL_IDS`.
+- Utilizează modele confirmate pentru generare text și streaming.
+- Preferă modele stabile și disponibile.
+- Evită introducerea unor modele care necesită activarea unui plan de facturare suplimentar fără o justificare clară.
+
+Nu încerca să păstrezi Gemma prin improvizații cu `systemInstruction` dacă integrarea Firebase AI Logic nu suportă modelul respectiv.
+
+## 6.2. Compatibilitatea Google Search
+
+Verifică separat suportul fiecărui model pentru `Tool.googleSearch()`.
+
+Păstrează proprietatea `supportsWebSearch` corectă pentru fiecare model.
+
+Pentru cereri explicite de căutare online:
+- Utilizează exclusiv modele compatibile.
+- Nu permite fallback către modele fără Google Search.
+- Nu prezenta răspunsuri fără grounding drept rezultate ale unei căutări online.
+
+Păstrează mecanismul de reîncercare fără Search numai pentru cererile obișnuite și conform logicii actuale a erorilor de cotă.
+
+## 6.3. Corectarea timeout-ului global
+
+În prezent:
+
+`TOTAL_FIRST_CHUNK_TIMEOUT_MS = 40_000L`
+
+Primele modele au timeout-uri de 18, 15 și 15 secunde. Totalul lor depășește limita globală.
+
+Astfel, un model ulterior poate avea la dispoziție doar câteva secunde, iar modelele de la finalul cascadei pot deveni practic inaccesibile.
+
+Corectează această neconcordanță.
+
+Nu modifica arbitrar doar valoarea globală.
+
+Proiectează un buget coerent între:
+- timeout-ul individual al fiecărui model;
+- timpul total de așteptare până la primul răspuns;
+- numărul modelelor efectiv disponibile;
+- reîncercările pentru erori recuperabile.
+
+Cascada trebuie să poată ajunge în mod real la modelele de rezervă, fără să producă întârzieri excesive utilizatorului.
+
+Păstrează mecanismul actual conform căruia nu se schimbă modelul după ce a început deja transmiterea unui răspuns parțial.
+
+## 6.4. Bugetul de context
+
+Examinează `DefaultContextManager` și `PromptSecurityFormatter`.
+
+În prezent există:
+- Istoric de până la 80.000 de caractere.
+- Documente atașate de până la 120.000 de caractere.
+- Rezumate de până la 20.000 de caractere.
+- Maximum 15 fapte de memorie, fiecare putând ajunge la 4.000 de caractere.
+
+În anumite combinații, dimensiunea totală a cererii poate deveni foarte mare.
+
+Introdu un buget total de context rezonabil și verificabil.
+
+Priorități:
+1. Cererea actuală a utilizatorului.
+2. Documentul atașat curent.
+3. Cele mai recente mesaje relevante.
+4. Rezumatul conversației.
+5. Faptele din memoria pe termen lung.
+
+Nu elimina tacit cererea utilizatorului și nu transmite documentul trunchiat fără să păstrezi informația `wasTruncated` sau un avertisment echivalent.
+
+Păstrează delimitarea datelor neverificate și protecțiile împotriva prompt injection.
+
+---
+
+# 7. EXTRAGEREA DOCUMENTELOR
+
+Fișier:
+`app/src/main/java/com/example/data/document/DocumentExtractor.kt`
+
+## 7.1. Inițializarea PDFBox
+
+În prezent, `pdfBoxInitialized` este `@Volatile`, dar secvența de verificare și inițializare nu este atomică.
+
+Protejează inițializarea `PDFBoxResourceLoader.init()` printr-un mecanism thread-safe, de exemplu `synchronized` sau `Mutex`.
+
+Nu permite inițializări concurente.
+
+## 7.2. Utilizarea memoriei la procesarea PDF
+
+Examinează posibilitatea folosirii:
+
+`MemoryUsageSetting.setupTempFileOnly()`
+
+la încărcarea documentelor PDF, dacă versiunea PDFBox Android utilizată acceptă această suprasarcină.
+
+Păstrează:
+- Limita de 20 MB.
+- Limita de 500 de pagini.
+- Limita de 120.000 de caractere extrase.
+- Timeout-ul de extragere.
+- Închiderea corectă a resurselor și curățarea fișierelor temporare.
+
+Prioritizează prevenirea consumului excesiv de memorie. Nu introduce un mecanism general de recuperare prin capturarea nediferențiată a `OutOfMemoryError`, deoarece poate lăsa aplicația într-o stare instabilă.
+
+## 7.3. Decodarea fișierelor TXT
+
+În `PlainTextBoundedReader`, codul utilizează UTF-8 și elimină BOM-ul detectat în primul bloc de text.
+
+Îmbunătățește decodarea pentru documentele vechi care conțin diacritice românești.
+
+Cerințe:
+- Detectează BOM pentru UTF-8, UTF-16 LE și UTF-16 BE.
+- Încearcă decodarea UTF-8 strictă.
+- Dacă secvențele UTF-8 sunt invalide, oferă un fallback documentat pentru Windows-1250 sau ISO-8859-2.
+- Păstrează limitele existente de dimensiune și caractere.
+- Evită încărcarea integrală a fișierelor în memorie.
+
+Testează cu fișiere care conțin diacritice românești în mai multe codificări.
+
+Nu introduce dependențe externe doar pentru decodare.
+
+## 7.4. Selectorul documentelor
+
+În `ChatScreen.kt`, elimină `application/octet-stream` din `SUPPORTED_DOCUMENT_MIME_TYPES`.
+
+Nu permite selectarea generică a fișierelor binare incompatibile cu extractorul actual.
+
+Păstrează suportul pentru PDF, TXT, Markdown și DOCX.
+
+---
+
+# 8. RANDAREA MARKDOWN
+
+Fișier:
+`app/src/main/java/com/example/ui/components/MarkdownText.kt`
+
+## 8.1. Liste ordonate imbricate
+
+În prezent, `MarkdownBlock.BulletItem` păstrează `indentLevel`, dar `MarkdownBlock.OrderedItem` nu păstrează indentarea.
+
+Adaugă `indentLevel` și pentru listele ordonate.
+
+Modifică parserul și rendererul astfel încât:
+- Listele numerotate imbricate să păstreze nivelurile de indentare.
+- Numerotarea să fie păstrată corect.
+- Listele ordonate și neordonate să aibă comportament vizual consecvent.
+
+Adaugă teste pentru liste imbricate.
+
+## 8.2. BlockQuote
+
+În rendererul `BlockQuote`, bara verticală utilizează o înălțime fixă de 20 dp.
+
+Înlocuiește înălțimea fixă cu o dimensiune determinată de conținut, folosind `IntrinsicSize.Min` pentru Row și `fillMaxHeight()` pentru bara verticală.
+
+Bara trebuie să acopere întregul citat, indiferent de numărul de rânduri.
+
+## 8.3. SelectionContainer și interacțiunile UI
+
+Examinează `SelectionContainer` care în prezent învelește întreaga coloană Markdown.
+
+Verifică în mod special interacțiunile cu:
+- Blocurile de cod.
+- Tabelele cu `horizontalScroll`.
+- Linkurile clickable.
+- Butoanele de copiere.
+
+Dacă există conflicte de gesturi sau probleme de selecție, limitează `SelectionContainer` la blocurile textuale adecvate.
+
+Păstrează atât selectarea textului, cât și funcționalitatea linkurilor, tabelelor și copierii codului.
+
+Nu elimina selecția textului ca soluție simplistă.
+
+## 8.4. Performanța în timpul streamingului
+
+`MarkdownText` parsează întregul text ori de câte ori conținutul se modifică.
+
+Verifică impactul asupra performanței la răspunsurile lungi și streaming rapid.
+
+Dacă există un cost semnificativ, optimizează procesarea blocurilor deja finalizate, astfel încât să nu fie reconstruite inutil la fiecare actualizare.
+
+Nu sacrifica fidelitatea Markdown și nu introduce cache-uri incorecte.
+
+---
+
+# 9. INTERFAȚĂ ȘI CONSISTENȚA INFORMAȚIILOR
+
+## 9.1. Sursa reală de stocare în AboutMemoryDialog
+
+Fișiere:
+- `ChatDialogs.kt`
+- `ChatScreen.kt`
+
+În prezent, informația despre stocare este furnizată printr-un text static.
+
+Afișează dinamic:
+- „Cloud Firestore (sincronizat în contul Google)” pentru utilizatorii autentificați.
+- „Room SQLite (stocare locală)” pentru utilizatorii fără cont.
+
+Nu prezenta stocarea locală drept sincronizare cloud.
+
+## 9.2. Limita de 15 fapte de memorie
+
+În `PromptSecurityFormatter.formatReferenceDataBlock()` există:
+
+`.take(15)`
+
+Aceasta înseamnă că pot fi stocate mai multe fapte de memorie decât cele care ajung efectiv în contextul modelului.
+
+Remediază lipsa informării utilizatorului.
+
+Preferabil:
+- Limitează adăugarea la 15 fapte active sau prezintă un avertisment clar înainte de depășire.
+- Dezactivează adăugarea unui fapt nou când limita este atinsă, dacă nu se înlocuiește un fapt existent.
+- Informează utilizatorul că modelul primește maximum 15 fapte de memorie.
+- Păstrează posibilitatea ștergerii faptelor existente.
+- Nu șterge automat datele de memorie existente la modificarea limitei.
+
+## 9.3. Refuzul notificărilor
+
+În prezent, butonul „Nu” din `NotificationOptInBar` doar închide bara, fără să salveze preferința de refuz.
+
+Drept urmare, solicitarea poate reapărea la fiecare 10 mesaje.
+
+Adaugă o preferință persistentă în `AppPreferences` pentru refuzul acestei solicitări.
+
+Cerințe:
+- Apăsarea „Nu” înregistrează refuzul.
+- Bara nu mai reapare automat după refuz.
+- Preferința se păstrează la repornirea aplicației.
+- Refuzul trebuie separat de starea reală a permisiunii Android.
+- Utilizatorul trebuie să poată modifica ulterior permisiunile din setările Android.
+
+Adaugă teste pentru comportamentul respectiv.
+
+## 9.4. Pictograma aplicației
+
+Examinează `ic_launcher_foreground.xml` și assetul JPEG utilizat în prezent.
+
+Verifică dacă acesta are un fundal integrat care împiedică afișarea corectă a pictogramei adaptive Android.
+
+Dacă este cazul, înlocuiește assetul cu un PNG transparent sau un VectorDrawable adecvat.
+
+Păstrează identitatea vizuală și simbolul QELION. Nu inventa un logo nou.
+
+Elimină din `colors.xml` numai resursele demonstrabil nefolosite.
+
+---
+
+# 10. TESTE ȘI VERIFICARE INTEGRALĂ
+
+Nu considera intervenția terminată înaintea verificării tuturor modificărilor.
+
+## 10.1. Teste Kotlin
+
+Actualizează și completează testele existente din:
+
+`app/src/test/java/com/example/`
+
+Acoperă cel puțin:
+
+- Reautentificarea cu același cont după Sign Out.
+- Curățarea instanțelor ViewModel vechi.
+- Anularea autentificării automate la inițierea celei manuale.
+- Race condition-ul dintre Stop și Send.
+- Reluarea fluxurilor Firestore după erori tranzitorii.
+- Resetarea conversației active după ștergerea confirmată de pe server.
+- Migrarea fără operațiuni N+1 pentru verificarea fiecărui mesaj.
+- Ștergerea conversațiilor în loturi.
+- Confirmarea operațiunilor Firestore înainte de raportarea succesului.
+- Ștergerea completă a datelor cloud.
+- Starea `SYNCED` numai după confirmări reale.
+- Mai multe scrieri simultane.
+- Modelele compatibile din cascada IA.
+- Accesibilitatea modelelor ulterioare în limita globală de timeout.
+- Bugetul total de context.
+- Decodarea TXT în UTF-8, UTF-16 și Windows-1250/ISO-8859-2.
+- Inițializarea PDFBox în condiții concurente.
+- Liste Markdown imbricate.
+- Randarea BlockQuote cu mai multe rânduri.
+- Persistența refuzului notificărilor.
+
+## 10.2. Teste Firestore
+
+Actualizează:
+
+`firestore.test.js`
+
+și regulile numai dacă modificările de comportament o impun în mod justificat.
+
+Testează cu emulatorul:
+- Accesul exclusiv al proprietarului.
+- Operațiunile de ștergere.
+- Consistența părinte-copil.
+- Crearea conversației urmată imediat de salvarea primului mesaj.
+- Restricțiile de dimensiune și tip ale documentelor.
+- Refuzarea accesului neautorizat.
+
+Nu slăbi regulile existente pentru a face testele să treacă.
+
+## 10.3. Compilare și teste reale
+
+Execută, dacă mediul permite:
+
+`./gradlew :app:testDebugUnitTest`
+
+`./gradlew :app:assembleDebug`
+
+`./gradlew :app:assembleRelease`
+
+Pentru testele Firestore:
+
+`npm install`
+
+`npm run test:emulator`
+
+Rulează și verificările disponibile pentru lint.
+
+Dacă unele comenzi nu pot fi executate din cauza configurației AI Studio, precizează exact acest lucru. Nu inventa rezultate și nu declara teste trecute fără să le fi executat.
+
+---
+
+# 11. RESTRICȚII EXPLICITE PRIVIND ACEASTĂ INTERVENȚIE
+
+Următoarele aspecte vor fi analizate și modificate separat. Nu le modifica acum:
+
+- Politica de confidențialitate și informarea utilizatorilor despre prelucrarea datelor.
+- Implementarea completă a ștergerii contului Firebase Authentication și fluxul de reautentificare recentă.
+- Configurația Firebase App Check și alegerea providerului de producție.
+- Identificatorul definitiv `applicationId`.
+- Semnarea aplicației.
+- Activarea R8 și minificarea Release.
+- Modificarea instrucțiunilor de sistem care prezintă dezvoltatorul QELION.
+- Eliminarea întrebării introductive despre dezvoltator.
+- Eliminarea linkurilor și a referințelor la site-ul și canalele dezvoltatorului.
+
+Aceste funcționalități nu trebuie schimbate accidental în timpul remedierilor tehnice.
+
+---
+
+# 12. RAPORT FINAL ȘI SINCRONIZARE GITHUB
+
+După toate modificările, prezintă un raport structurat:
+
+**A. Fișiere modificate**
+
+Enumeră fiecare fișier modificat și explică pe scurt intervenția.
+
+**B. Autentificare și concurență**
+
+Explică remedierile din ciclul de viață ViewModel, Google Sign-In și submissionLock.
+
+**C. Firestore**
+
+Explică modul în care ai remediat migrarea, sincronizarea, ștergerea conversațiilor și ștergerea tuturor datelor cloud.
+
+**D. Cascada IA**
+
+Prezintă modelele păstrate, modelele eliminate, motivele compatibilității și noile timeout-uri.
+
+**E. Documente și Markdown**
+
+Prezintă îmbunătățirile și eventualele limitări rămase.
+
+**F. Teste**
+
+Enumeră comenzile executate, rezultatele reale și testele care nu au putut fi rulate.
+
+**G. Probleme nerezolvate**
+
+Menționează sincer orice problemă pe care nu ai reușit să o remediezi.
+
+**H. GitHub**
+
+Confirmă dacă toate modificările au fost salvate și sincronizate efectiv în:
+
+https://github.com/vladvatel/QELION
+
+Nu declara sincronizarea încheiată înainte de confirmarea efectivă.
+
+## CERINȚA FINALĂ
+
+Aplică remedierile direct în proiect, păstrează funcționalitățile care funcționează deja și verifică fiecare intervenție.
+
+Prioritatea este corectitudinea funcțională, integritatea datelor, fiabilitatea sincronizării, securitatea și stabilitatea aplicației.
+
+Nu simplifica artificial proiectul doar pentru a reduce numărul de linii de cod și nu elimina funcționalități pentru a ascunde problemele existente.
+
+Vreau un QELION mai stabil și mai robust, nu o versiune redusă a aplicației.

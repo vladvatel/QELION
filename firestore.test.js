@@ -314,3 +314,338 @@ test("Owner can manage memoryFacts while cross-user and tampered writes fail", a
   await assertFails(bobDb.collection("users").doc(ALICE_UID).collection("memoryFacts").get());
   await assertFails(bobDb.collection("users").doc(ALICE_UID).collection("memoryFacts").doc(factId).delete());
 });
+
+test("Immediate createConversation followed by saveMessage atomic batch and deterministic documentId ordering succeed", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const created = new Date(Date.now() - 2000);
+  const convId = "conv-immediate-1";
+  const convRef = aliceDb.collection("users").doc(ALICE_UID).collection("conversations").doc(convId);
+
+  // Create conversation and immediately enqueue atomic saveMessage batch
+  await assertSucceeds(
+    convRef.set({
+      userId: ALICE_UID,
+      title: "Conversație imediată",
+      clientCreatedAt: 5000,
+      clientUpdatedAt: 5000,
+      createdAt: created,
+      updatedAt: created,
+    })
+  );
+
+  // Two messages with identical clientCreatedAt to exercise secondary documentId() tie-breaker
+  const batchB = aliceDb.batch();
+  batchB.set(convRef.collection("messages").doc("msg-b"), {
+    userId: ALICE_UID,
+    conversationId: convId,
+    role: "ASSISTANT",
+    content: "Răspuns B",
+    clientCreatedAt: 5000,
+    failed: false,
+    createdAt: created,
+    updatedAt: created,
+  });
+  batchB.update(convRef, { clientUpdatedAt: 5000, updatedAt: created });
+  await assertSucceeds(batchB.commit());
+
+  const batchA = aliceDb.batch();
+  batchA.set(convRef.collection("messages").doc("msg-a"), {
+    userId: ALICE_UID,
+    conversationId: convId,
+    role: "USER",
+    content: "Mesaj A",
+    clientCreatedAt: 5000,
+    failed: false,
+    createdAt: created,
+    updatedAt: created,
+  });
+  batchA.update(convRef, { clientUpdatedAt: 5000, updatedAt: created });
+  await assertSucceeds(batchA.commit());
+
+  const orderedSnap = await assertSucceeds(
+    convRef
+      .collection("messages")
+      .orderBy("clientCreatedAt", "asc")
+      .orderBy("__name__", "asc")
+      .get()
+  );
+  const assert = require("node:assert/strict");
+  assert.deepEqual(
+    orderedSnap.docs.map((d) => d.id),
+    ["msg-a", "msg-b"]
+  );
+});
+
+test("Owner can delete messages, conversations, memoryFacts, and profile doc while unauthorized user is rejected", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+  const now = new Date(Date.now() - 2000);
+  const userRef = aliceDb.collection("users").doc(ALICE_UID);
+  const convRef = userRef.collection("conversations").doc("conv-del-1");
+  const msg1Ref = convRef.collection("messages").doc("m-1");
+  const msg2Ref = convRef.collection("messages").doc("m-2");
+  const factRef = userRef.collection("memoryFacts").doc("f-1");
+
+  await assertSucceeds(
+    userRef.set({
+      userId: ALICE_UID,
+      startupDestination: "NEW_CHAT",
+      developerIntroShown: true,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertSucceeds(
+    convRef.set({
+      userId: ALICE_UID,
+      title: "De șters",
+      clientCreatedAt: 100,
+      clientUpdatedAt: 100,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertSucceeds(
+    msg1Ref.set({
+      userId: ALICE_UID,
+      conversationId: "conv-del-1",
+      role: "USER",
+      content: "Unu",
+      clientCreatedAt: 100,
+      failed: false,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertSucceeds(
+    msg2Ref.set({
+      userId: ALICE_UID,
+      conversationId: "conv-del-1",
+      role: "ASSISTANT",
+      content: "Doi",
+      clientCreatedAt: 200,
+      failed: false,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertSucceeds(
+    factRef.set({
+      userId: ALICE_UID,
+      factKey: "Cheie",
+      factValue: "Valoare",
+      clientUpdatedAt: 100,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Unauthorized deletes denied
+  const bobUserRef = bobDb.collection("users").doc(ALICE_UID);
+  await assertFails(bobUserRef.collection("conversations").doc("conv-del-1").collection("messages").doc("m-1").delete());
+  await assertFails(bobUserRef.collection("conversations").doc("conv-del-1").delete());
+  await assertFails(bobUserRef.collection("memoryFacts").doc("f-1").delete());
+  await assertFails(bobUserRef.delete());
+  await assertFails(unauthDb.collection("users").doc(ALICE_UID).delete());
+
+  // Owner batch-deletes child messages first, then parent conversation, facts, and profile doc
+  const msgBatch = aliceDb.batch();
+  msgBatch.delete(msg1Ref);
+  msgBatch.delete(msg2Ref);
+  await assertSucceeds(msgBatch.commit());
+  await assertSucceeds(convRef.delete());
+  await assertSucceeds(factRef.delete());
+  await assertSucceeds(userRef.delete());
+});
+
+test("Document size, enum, type, negative timestamp, parent-child ID, and userId spoofing restrictions are enforced", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const now = new Date(Date.now() - 2000);
+  const convId = "conv-valid-1";
+  const convRef = aliceDb.collection("users").doc(ALICE_UID).collection("conversations").doc(convId);
+
+  // Empty & oversized conversation title rejected
+  await assertFails(
+    convRef.set({
+      userId: ALICE_UID,
+      title: "",
+      clientCreatedAt: 100,
+      clientUpdatedAt: 100,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertFails(
+    convRef.set({
+      userId: ALICE_UID,
+      title: "T".repeat(201),
+      clientCreatedAt: 100,
+      clientUpdatedAt: 100,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  // Negative clientCreatedAt rejected
+  await assertFails(
+    convRef.set({
+      userId: ALICE_UID,
+      title: "Valid",
+      clientCreatedAt: -1,
+      clientUpdatedAt: 100,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  // Spoofed userId inside own namespace rejected
+  await assertFails(
+    convRef.set({
+      userId: BOB_UID,
+      title: "Spoof",
+      clientCreatedAt: 100,
+      clientUpdatedAt: 100,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  // Cross-user create rejected even with matching path userId
+  await assertFails(
+    bobDb.collection("users").doc(ALICE_UID).collection("conversations").doc("conv-bob").set({
+      userId: ALICE_UID,
+      title: "Cross-user",
+      clientCreatedAt: 100,
+      clientUpdatedAt: 100,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Create valid parent conversation
+  await assertSucceeds(
+    convRef.set({
+      userId: ALICE_UID,
+      title: "Valid",
+      clientCreatedAt: 100,
+      clientUpdatedAt: 100,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Oversized summaryMemory rejected (> 20000 chars)
+  await assertFails(
+    convRef.update({
+      summaryMemory: "S".repeat(20001),
+      updatedAt: now,
+    })
+  );
+
+  // Parent-child conversationId mismatch rejected
+  await assertFails(
+    convRef.collection("messages").doc("msg-mismatch").set({
+      userId: ALICE_UID,
+      conversationId: "other-conv-id",
+      role: "USER",
+      content: "Mismatch",
+      clientCreatedAt: 100,
+      failed: false,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Invalid role enum rejected
+  await assertFails(
+    convRef.collection("messages").doc("msg-bad-role").set({
+      userId: ALICE_UID,
+      conversationId: convId,
+      role: "SYSTEM",
+      content: "Not allowed",
+      clientCreatedAt: 100,
+      failed: false,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Invalid attachmentFormat rejected
+  await assertFails(
+    convRef.collection("messages").doc("msg-bad-format").set({
+      userId: ALICE_UID,
+      conversationId: convId,
+      role: "USER",
+      content: "File",
+      attachmentName: "script.exe",
+      attachmentFormat: "EXE",
+      attachmentContent: "binary",
+      clientCreatedAt: 100,
+      failed: false,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Oversized message content (> 250000 chars) rejected
+  await assertFails(
+    convRef.collection("messages").doc("msg-huge").set({
+      userId: ALICE_UID,
+      conversationId: convId,
+      role: "ASSISTANT",
+      content: "A".repeat(250001),
+      clientCreatedAt: 100,
+      failed: false,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Wrong field type (`failed` as string) rejected
+  await assertFails(
+    convRef.collection("messages").doc("msg-bad-type").set({
+      userId: ALICE_UID,
+      conversationId: convId,
+      role: "USER",
+      content: "Salut",
+      clientCreatedAt: 100,
+      failed: "false",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Oversized memoryFact value (> 4000 chars) and empty key rejected
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).collection("memoryFacts").doc("fact-huge").set({
+      userId: ALICE_UID,
+      factKey: "Cheie",
+      factValue: "V".repeat(4001),
+      clientUpdatedAt: 100,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).collection("memoryFacts").doc("fact-empty-key").set({
+      userId: ALICE_UID,
+      factKey: "",
+      factValue: "Valoare",
+      clientUpdatedAt: 100,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Invalid document ID with forbidden chars rejected
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).collection("conversations").doc("bad id with spaces!").set({
+      userId: ALICE_UID,
+      title: "Bad ID",
+      clientCreatedAt: 100,
+      clientUpdatedAt: 100,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+});
+

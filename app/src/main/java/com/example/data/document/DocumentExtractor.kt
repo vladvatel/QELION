@@ -8,6 +8,7 @@ import com.example.R
 import com.example.domain.model.AttachedDocument
 import com.example.domain.model.DocumentFormat
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
+import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException
 import com.tom_roush.pdfbox.text.PDFTextStripper
@@ -22,12 +23,16 @@ import org.xml.sax.Attributes
 import org.xml.sax.InputSource
 import org.xml.sax.SAXException
 import org.xml.sax.helpers.DefaultHandler
+import java.io.BufferedInputStream
 import java.io.ByteArrayInputStream
 import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.InputStreamReader
 import java.io.StringReader
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.Charset
+import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
 import java.util.UUID
 import java.util.zip.ZipInputStream
@@ -96,15 +101,152 @@ class BoundedInputStream(
 }
 
 /**
+ * Thread-safe double-checked one-time initializer.
+ * If [block] throws, the initializer remains uninitialized so a later attempt can retry cleanly.
+ */
+class ThreadSafeOnceInitializer {
+    private val lock = Any()
+
+    @Volatile
+    private var initialized = false
+
+    val isInitialized: Boolean
+        get() = initialized
+
+    fun ensureInitialized(block: () -> Unit) {
+        if (initialized) return
+        synchronized(lock) {
+            if (!initialized) {
+                block()
+                initialized = true
+            }
+        }
+    }
+}
+
+data class DecodedTextResult(
+    val text: String,
+    val wasTruncated: Boolean,
+    val charsetName: String
+)
+
+/**
  * Streams plain-text input while enforcing a strict character cap so large TXT/Markdown files
  * are never loaded completely into memory.
+ *
+ * Decoding order (no external dependencies):
+ * 1. Explicit BOM detection: UTF-8 (`EF BB BF`), UTF-16 LE (`FF FE`), UTF-16 BE (`FE FF`).
+ * 2. Strict UTF-8 decoding (`CodingErrorAction.REPORT`) over a bounded rewindable stream window.
+ * 3. Legacy Romanian fallback (`windows-1250`, or `ISO-8859-2` if unavailable on the runtime)
+ *    when invalid UTF-8 byte sequences are encountered (handles legacy `ă, â, î, ş/ș, ţ/ț`).
  */
 object PlainTextBoundedReader {
+    private const val STREAM_BUFFER_BYTES = 8 * 1024
+    private const val MAX_UTF8_MARK_BYTES = 512 * 1024
+
+    internal fun resolveLegacyRomanianCharset(): Charset {
+        return runCatching { Charset.forName("windows-1250") }
+            .recoverCatching { Charset.forName("ISO-8859-2") }
+            .getOrDefault(StandardCharsets.ISO_8859_1)
+    }
+
     fun readBounded(
         inputStream: InputStream,
         maxChars: Int = AndroidDocumentExtractor.MAX_EXTRACTED_CHARS
     ): Pair<String, Boolean> {
-        val reader = InputStreamReader(inputStream, StandardCharsets.UTF_8)
+        val result = readBoundedWithEncoding(inputStream, maxChars)
+        return result.text to result.wasTruncated
+    }
+
+    fun readBoundedWithEncoding(
+        inputStream: InputStream,
+        maxChars: Int = AndroidDocumentExtractor.MAX_EXTRACTED_CHARS
+    ): DecodedTextResult {
+        if (maxChars <= 0) {
+            return DecodedTextResult(text = "", wasTruncated = false, charsetName = StandardCharsets.UTF_8.name())
+        }
+        val buffered = BufferedInputStream(inputStream, STREAM_BUFFER_BYTES)
+
+        // Step 1: Detect BOM (max 3 bytes) without consuming regular content.
+        buffered.mark(4)
+        val b0 = buffered.read()
+        if (b0 == -1) {
+            return DecodedTextResult(text = "", wasTruncated = false, charsetName = StandardCharsets.UTF_8.name())
+        }
+        val b1 = buffered.read()
+        val b2 = if (b0 == 0xEF && b1 == 0xBB) buffered.read() else -1
+
+        val hasUtf8Bom = b0 == 0xEF && b1 == 0xBB && b2 == 0xBF
+        val hasUtf16LeBom = b0 == 0xFF && b1 == 0xFE
+        val hasUtf16BeBom = b0 == 0xFE && b1 == 0xFF
+
+        when {
+            hasUtf16LeBom -> {
+                val (text, truncated) = readWithCharset(
+                    stream = buffered,
+                    charset = StandardCharsets.UTF_16LE,
+                    strict = false,
+                    maxChars = maxChars
+                )
+                return DecodedTextResult(text, truncated, StandardCharsets.UTF_16LE.name())
+            }
+            hasUtf16BeBom -> {
+                val (text, truncated) = readWithCharset(
+                    stream = buffered,
+                    charset = StandardCharsets.UTF_16BE,
+                    strict = false,
+                    maxChars = maxChars
+                )
+                return DecodedTextResult(text, truncated, StandardCharsets.UTF_16BE.name())
+            }
+            hasUtf8Bom -> {
+                // Stream position is already right after EF BB BF.
+            }
+            else -> {
+                buffered.reset()
+            }
+        }
+
+        // Step 2: Strict UTF-8 over a bounded mark window (never buffers an entire 20 MB file).
+        val worstCaseUtf8Bytes = ((maxChars.toLong() + 1L) * 4L + STREAM_BUFFER_BYTES.toLong())
+            .coerceAtMost((MAX_UTF8_MARK_BYTES + STREAM_BUFFER_BYTES).toLong())
+            .toInt()
+        buffered.mark(worstCaseUtf8Bytes)
+
+        return try {
+            val (text, truncated) = readWithCharset(
+                stream = buffered,
+                charset = StandardCharsets.UTF_8,
+                strict = true,
+                maxChars = maxChars
+            )
+            DecodedTextResult(text, truncated, StandardCharsets.UTF_8.name())
+        } catch (_: CharacterCodingException) {
+            // Step 3: Rewind and decode with Windows-1250 (legacy Romanian ANSI encoding).
+            buffered.reset()
+            val fallbackCharset = resolveLegacyRomanianCharset()
+            val (text, truncated) = readWithCharset(
+                stream = buffered,
+                charset = fallbackCharset,
+                strict = false,
+                maxChars = maxChars
+            )
+            DecodedTextResult(text, truncated, fallbackCharset.name())
+        }
+    }
+
+    private fun readWithCharset(
+        stream: InputStream,
+        charset: Charset,
+        strict: Boolean,
+        maxChars: Int
+    ): Pair<String, Boolean> {
+        val decoder = charset.newDecoder()
+        val action = if (strict) CodingErrorAction.REPORT else CodingErrorAction.REPLACE
+        decoder.onMalformedInput(action)
+        decoder.onUnmappableCharacter(action)
+
+        val reader = InputStreamReader(stream, decoder)
         val buffer = CharArray(4096)
         val sb = StringBuilder(minOf(maxChars, 16_384))
         val targetLimit = maxChars + 1
@@ -151,8 +293,7 @@ class AndroidDocumentExtractor(
         const val MAX_PDF_PAGES = 500
         private const val EXTRACTION_TIMEOUT_MS = 30_000L
 
-        @Volatile
-        private var pdfBoxInitialized = false
+        private val pdfBoxInitializer = ThreadSafeOnceInitializer()
 
         fun detectDocumentFormat(fileName: String, mimeType: String?): DocumentFormat? {
             val lowerName = fileName.lowercase()
@@ -312,11 +453,11 @@ class AndroidDocumentExtractor(
     }
 
     private suspend fun extractPdfText(inputStream: InputStream): Pair<String, Boolean> {
-        if (!pdfBoxInitialized) {
+        pdfBoxInitializer.ensureInitialized {
             PDFBoxResourceLoader.init(context.applicationContext)
-            pdfBoxInitialized = true
         }
-        return PDDocument.load(inputStream).use { document ->
+        // Stream PDF scratch buffers to temp files (cleaned automatically on PDDocument.close()).
+        return PDDocument.load(inputStream, MemoryUsageSetting.setupTempFileOnly()).use { document ->
             val totalPages = document.numberOfPages
             if (totalPages > MAX_PDF_PAGES) {
                 throw PdfPageLimitExceededException(totalPages, MAX_PDF_PAGES)

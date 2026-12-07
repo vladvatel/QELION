@@ -458,31 +458,31 @@ class QelionReliabilityAndSecurityTest {
             listOf(
                 "gemini-4-hydrogen",
                 "gemini-3.8-flash",
-                "gemini-3.6-flash",
-                "gemini-3-flash-preview",
-                "gemini-3.5-flash-lite",
-                "gemini-3.1-flash-lite"
+                "gemini-3.5-flash-lite"
             ),
             explicitCandidates.map { it.apiModelId }
         )
         assertTrue(explicitCandidates.all { it.supportsWebSearch })
         assertFalse(explicitCandidates.any { it.apiModelId.startsWith("gemma-") })
+        assertFalse(explicitCandidates.any { it.apiModelId.contains("preview") })
 
         val normalCandidates = FirebaseGeminiAiProvider.selectCandidatesForRequest(explicitWebSearch = false)
-        assertEquals(8, normalCandidates.size)
-        assertTrue(normalCandidates.any { it.apiModelId == "gemma-4-31b-it" })
-        assertTrue(normalCandidates.any { it.apiModelId == "gemma-4-26b-a4b-it" })
+        assertEquals(3, normalCandidates.size)
+        assertEquals(
+            listOf("gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash-lite"),
+            normalCandidates.map { it.apiModelId }
+        )
 
-        // Model-decided plan: attaches googleSearch to all 6 Gemini models + conditional quota retry without tool
+        // Model-decided plan: attaches googleSearch to all 3 verified Gemini models + conditional quota retry without tool
         val normalPlan = FirebaseGeminiAiProvider.buildExecutionPlan(explicitWebSearch = false)
-        assertEquals(6 * 2 + 2, normalPlan.size)
+        assertEquals(3 * 2, normalPlan.size)
         assertTrue(normalPlan[0].spec.apiModelId == "gemini-4-hydrogen" && normalPlan[0].enableWebSearch && !normalPlan[0].onlyOnPriorQuotaFailure)
         assertTrue(normalPlan[1].spec.apiModelId == "gemini-4-hydrogen" && !normalPlan[1].enableWebSearch && normalPlan[1].onlyOnPriorQuotaFailure)
-        assertTrue(normalPlan.last().spec.apiModelId == "gemma-4-26b-a4b-it" && !normalPlan.last().enableWebSearch && !normalPlan.last().onlyOnPriorQuotaFailure)
+        assertTrue(normalPlan.last().spec.apiModelId == "gemini-3.5-flash-lite" && !normalPlan.last().enableWebSearch && normalPlan.last().onlyOnPriorQuotaFailure)
 
-        // Explicit plan: ONLY 6 search-enabled attempts, zero no-tool retries, zero Gemma models
+        // Explicit plan: ONLY 3 search-enabled attempts, zero no-tool retries, zero unverified/Gemma models
         val explicitPlan = FirebaseGeminiAiProvider.buildExecutionPlan(explicitWebSearch = true)
-        assertEquals(6, explicitPlan.size)
+        assertEquals(3, explicitPlan.size)
         assertTrue(explicitPlan.all { it.enableWebSearch && !it.onlyOnPriorQuotaFailure && it.spec.supportsWebSearch })
     }
 
@@ -508,7 +508,7 @@ class QelionReliabilityAndSecurityTest {
             threw = true
         }
         assertTrue(threw)
-        assertEquals(6, attempted.size)
+        assertEquals(3, attempted.size)
         assertFalse(attempted.contains("gemma-4-31b-it"))
 
         // Mid-stream failure after emitting first chunk MUST NOT switch models
@@ -893,8 +893,10 @@ class QelionReliabilityAndSecurityTest {
         }
 
         assertNotNull(timedOutException)
-        assertEquals(40_000L, timedOutException!!.timeoutMs)
-        assertEquals(40_000L, currentTime)
+        val timeoutError = requireNotNull(timedOutException)
+        assertEquals(FirebaseGeminiAiProvider.TOTAL_FIRST_CHUNK_TIMEOUT_MS, timeoutError.timeoutMs)
+        assertEquals(50_000L, timeoutError.timeoutMs)
+        assertEquals(50_000L, currentTime)
         assertEquals(listOf("m1", "m2", "m3"), attempted)
     }
 
