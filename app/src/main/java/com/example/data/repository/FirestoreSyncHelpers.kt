@@ -57,14 +57,18 @@ class CloudOperationInterruptedException(
  *    remain in flight (`pendingWrites > 0`).
  * 5. Write or stream errors surface [CloudSyncStatus.ERROR].
  * 6. Cancelled writes ([onWriteCancelled]) decrement `pendingWrites` without recording success
- *    and mark state as uncertain (`hasUncertainCancellation == true`), blocking [CloudSyncStatus.SYNCED]
- *    until a subsequent authoritative server snapshot (`!isFromCache && !hasPendingWrites`)
- *    confirms the live server state with zero writes in flight.
+ *    and register a distinct [ReconciliationRequirement] bound to the exact
+ *    [CloudReconciliationScope] and `sessionId`. Generic snapshots ([onSnapshotMetadata]) MUST
+ *    NEVER clear pending reconciliation requirements; each requirement can only be cleared by
+ *    [markReconciled] / [markTokenReconciled] after authoritative server verification
+ *    (`Source.SERVER`) of that exact resource, or by [markSupersededByConfirmedScope] when a
+ *    later **server-confirmed** operation targeting the exact same resource finishes.
  * 7. [CloudSyncStatus.SYNCED] requires server confirmation (`!isFromCache && !hasPendingWrites`),
  *    zero pending writes, zero active errors, and zero unreconciled cancellations.
  * 8. `pendingWrites` never goes negative.
  * 9. Each [WriteToken] can be finalized at most once ([AtomicReference.compareAndSet]).
- * 10. Tokens bound to a previous session ID cannot mutate a newly switched session.
+ * 10. Tokens and reconciliation confirmations bound to a previous session ID cannot mutate a
+ *     newly switched session.
  */
 class CloudSyncStateTracker(
     initialStatus: CloudSyncStatus = CloudSyncStatus.SYNCING,
@@ -72,7 +76,8 @@ class CloudSyncStateTracker(
 ) {
     class WriteToken internal constructor(
         val id: Long,
-        val sessionId: String?
+        val sessionId: String?,
+        val scope: CloudReconciliationScope
     ) {
         private val state = AtomicReference(WriteOutcome.PENDING)
 
@@ -90,29 +95,37 @@ class CloudSyncStateTracker(
     private val lock = Any()
     private var activeSessionId: String? = initialSessionId
     private var nextTokenId: Long = 0L
+    private var nextRequirementId: Long = 0L
     private var pendingWrites: Int = 0
     private var hasReceivedServerSnapshot: Boolean = false
     private var lastSnapshotFromCache: Boolean = true
     private var lastSnapshotHasPendingWrites: Boolean = false
     private var hasWriteError: Boolean = false
     private var hasStreamError: Boolean = false
-    private var hasUncertainCancelledWrite: Boolean = false
+    private val pendingReconciliations = LinkedHashMap<Long, ReconciliationRequirement>()
 
     private val _status = MutableStateFlow(initialStatus)
     val status: StateFlow<CloudSyncStatus> = _status.asStateFlow()
+
+    private val _hasPendingReconciliations = MutableStateFlow(false)
+    val hasPendingReconciliations: StateFlow<Boolean> = _hasPendingReconciliations.asStateFlow()
 
     val pendingWriteCount: Int
         get() = synchronized(lock) { pendingWrites }
 
     val hasUncertainCancellation: Boolean
-        get() = synchronized(lock) { hasUncertainCancelledWrite }
+        get() = synchronized(lock) { pendingReconciliations.isNotEmpty() }
+
+    val pendingReconciliationRequirements: List<ReconciliationRequirement>
+        get() = synchronized(lock) { pendingReconciliations.values.toList() }
 
     val currentSessionId: String?
         get() = synchronized(lock) { activeSessionId }
 
     /**
-     * Resets tracker state for a new user session so any in-flight [WriteToken] created under
-     * the prior session becomes foreign and can never alter the new session's counters or status.
+     * Resets tracker state for a new user session so any in-flight [WriteToken] or pending
+     * [ReconciliationRequirement] created under the prior session becomes foreign and can never
+     * alter the new session's counters or status.
      */
     fun switchSession(
         newSessionId: String?,
@@ -126,18 +139,21 @@ class CloudSyncStateTracker(
             lastSnapshotHasPendingWrites = false
             hasWriteError = false
             hasStreamError = false
-            hasUncertainCancelledWrite = false
+            pendingReconciliations.clear()
+            _hasPendingReconciliations.value = false
             _status.value = initialStatus
         }
     }
 
-    fun beginWrite(): WriteToken = synchronized(lock) {
+    fun beginWrite(
+        scope: CloudReconciliationScope = CloudReconciliationScope.Unscoped()
+    ): WriteToken = synchronized(lock) {
         pendingWrites += 1
         hasWriteError = false
         nextTokenId += 1L
         val session = activeSessionId
         recomputeLocked()
-        WriteToken(id = nextTokenId, sessionId = session)
+        WriteToken(id = nextTokenId, sessionId = session, scope = scope)
     }
 
     fun onWriteSuccess(token: WriteToken): Boolean = synchronized(lock) {
@@ -167,10 +183,10 @@ class CloudSyncStateTracker(
      * Finalizes a cancelled write without recording it as succeeded.
      *
      * Decrements `pendingWrites` immediately (preventing stuck counters), leaves the token
-     * terminal with [WriteOutcome.CANCELLED] (preventing double finalization), and marks the
-     * session's server state as uncertain so [CloudSyncStatus.SYNCED] is NOT emitted until a
-     * fresh authoritative server snapshot (`!isFromCache && !hasPendingWrites`) confirms state
-     * after all pending writes settle.
+     * terminal with [WriteOutcome.CANCELLED] (preventing double finalization), and registers a
+     * distinct [ReconciliationRequirement] bound to `token.scope` and `token.sessionId` so
+     * [CloudSyncStatus.SYNCED] is NOT emitted until that exact operation is reconciled against
+     * the server (`Source.SERVER`).
      */
     fun onWriteCancelled(token: WriteToken): Boolean = synchronized(lock) {
         if (token.sessionId != activeSessionId) {
@@ -179,18 +195,109 @@ class CloudSyncStateTracker(
         }
         if (!token.claimCompletion(WriteOutcome.CANCELLED)) return false
         pendingWrites = (pendingWrites - 1).coerceAtLeast(0)
-        hasUncertainCancelledWrite = true
+        nextRequirementId += 1L
+        val requirement = ReconciliationRequirement(
+            id = nextRequirementId,
+            tokenId = token.id,
+            sessionId = token.sessionId,
+            scope = token.scope
+        )
+        pendingReconciliations[requirement.id] = requirement
+        _hasPendingReconciliations.value = pendingReconciliations.isNotEmpty()
         recomputeLocked()
         true
     }
 
     /**
+     * Restores a persisted pending [CloudReconciliationScope] (e.g. after app restart) strictly
+     * for [sessionId]. Foreign session IDs and duplicate already-registered scopes are ignored.
+     */
+    fun registerRestoredReconciliation(
+        scope: CloudReconciliationScope,
+        sessionId: String?
+    ): ReconciliationRequirement? = synchronized(lock) {
+        if (sessionId != activeSessionId) return null
+        if (pendingReconciliations.values.any { it.sessionId == sessionId && it.scope == scope }) {
+            return null
+        }
+        nextRequirementId += 1L
+        val requirement = ReconciliationRequirement(
+            id = nextRequirementId,
+            tokenId = -nextRequirementId,
+            sessionId = sessionId,
+            scope = scope
+        )
+        pendingReconciliations[requirement.id] = requirement
+        _hasPendingReconciliations.value = pendingReconciliations.isNotEmpty()
+        recomputeLocked()
+        requirement
+    }
+
+    /**
+     * Clears a single verified [ReconciliationRequirement] by its unique [requirementId],
+     * strictly checking that [expectedSessionId] matches both the active session and the
+     * requirement's originating session. Other pending requirements remain untouched.
+     */
+    fun markReconciled(requirementId: Long, expectedSessionId: String?): Boolean = synchronized(lock) {
+        if (expectedSessionId != activeSessionId) return false
+        val existing = pendingReconciliations[requirementId] ?: return false
+        if (existing.sessionId != expectedSessionId) return false
+        pendingReconciliations.remove(requirementId)
+        _hasPendingReconciliations.value = pendingReconciliations.isNotEmpty()
+        recomputeLocked()
+        true
+    }
+
+    /**
+     * Convenience wrapper clearing the requirement created for a cancelled [tokenId] within
+     * [expectedSessionId].
+     */
+    fun markTokenReconciled(tokenId: Long, expectedSessionId: String?): Boolean = synchronized(lock) {
+        if (expectedSessionId != activeSessionId) return false
+        val match = pendingReconciliations.values.firstOrNull {
+            it.tokenId == tokenId && it.sessionId == expectedSessionId
+        } ?: return false
+        pendingReconciliations.remove(match.id)
+        _hasPendingReconciliations.value = pendingReconciliations.isNotEmpty()
+        recomputeLocked()
+        true
+    }
+
+    /**
+     * Clears only those pending requirements in [expectedSessionId] that are explicitly
+     * superseded by a **server-confirmed** execution of [confirmedScope] (via
+     * [CloudReconciliationScope.supersedes]). Never touches unrelated operations or other sessions.
+     */
+    fun markSupersededByConfirmedScope(
+        confirmedScope: CloudReconciliationScope,
+        expectedSessionId: String?
+    ): Int = synchronized(lock) {
+        if (expectedSessionId != activeSessionId) return 0
+        val toRemove = pendingReconciliations.values
+            .filter { it.sessionId == expectedSessionId && confirmedScope.supersedes(it.scope) }
+            .map { it.id }
+        if (toRemove.isEmpty()) return 0
+        toRemove.forEach { pendingReconciliations.remove(it) }
+        _hasPendingReconciliations.value = pendingReconciliations.isNotEmpty()
+        recomputeLocked()
+        toRemove.size
+    }
+
+    /**
      * Marks a token from a superseded/inactive session as [WriteOutcome.CANCELLED] without
-     * mutating counters, error flags, or [status] on this tracker.
+     * mutating counters, error flags, pending reconciliations, or [status] on this tracker.
      */
     fun discardForeignToken(token: WriteToken): Boolean =
         token.claimCompletion(WriteOutcome.CANCELLED)
 
+    /**
+     * Records snapshot metadata from an active Firestore stream.
+     *
+     * IMPORTANT: Generic snapshot metadata MUST NEVER clear [pendingReconciliations], because
+     * an authoritative snapshot of one collection (e.g. `conversations`) does not prove that an
+     * interrupted operation on another collection or document (e.g. `memoryFacts`, `messages`,
+     * or `users/{uid}` profile) completed on the server.
+     */
     fun onSnapshotMetadata(isFromCache: Boolean, hasPendingWrites: Boolean) {
         synchronized(lock) {
             lastSnapshotFromCache = isFromCache
@@ -198,9 +305,6 @@ class CloudSyncStateTracker(
             if (!isFromCache) {
                 hasReceivedServerSnapshot = true
                 hasStreamError = false
-                if (!hasPendingWrites && pendingWrites == 0) {
-                    hasUncertainCancelledWrite = false
-                }
             }
             recomputeLocked()
         }
@@ -224,7 +328,7 @@ class CloudSyncStateTracker(
         _status.value = when {
             hasWriteError || hasStreamError -> CloudSyncStatus.ERROR
             pendingWrites > 0 -> CloudSyncStatus.SYNCING
-            hasUncertainCancelledWrite -> CloudSyncStatus.SYNCING
+            pendingReconciliations.isNotEmpty() -> CloudSyncStatus.SYNCING
             !hasReceivedServerSnapshot -> CloudSyncStatus.SYNCING
             lastSnapshotFromCache || lastSnapshotHasPendingWrites -> CloudSyncStatus.SYNCING
             else -> CloudSyncStatus.SYNCED
@@ -234,17 +338,25 @@ class CloudSyncStateTracker(
 
 /**
  * Runs a server-confirmed write/delete/migration [block] with strict [CloudSyncStateTracker]
- * accounting, session-switch isolation, and proper cancellation handling:
+ * accounting, operation-specific [CloudReconciliationScope] tracking, session-switch isolation,
+ * and proper cancellation handling:
  * - Never calls [CloudSyncStateTracker.onWriteSuccess] when cancelled or after a session switch.
- * - Rethrows [CancellationException] when the calling coroutine itself is cancelled, after
- *   calling [CloudSyncStateTracker.onWriteCancelled] (or discarding the token if the session changed).
- * - Converts an external Task cancellation on an still-active coroutine into
+ * - On cancellation, registers a distinct [ReconciliationRequirement] for [scope] without running
+ *   any network verification inside `NonCancellable`.
+ * - On full server-confirmed completion of the active session, clears prior requirements explicitly
+ *   superseded by [scope] (when [reconcileSupersededOnSuccess] is `true`).
+ * - Rethrows [CancellationException] when the calling coroutine itself is cancelled.
+ * - Converts an external Task cancellation on a still-active coroutine into
  *   `Result.failure(CloudOperationInterruptedException)` so callers never mistake an interrupted
  *   partial mutation for complete success.
  */
 suspend fun <T> executeTrackedServerOperation(
     tracker: CloudSyncStateTracker,
     isSessionActive: () -> Boolean,
+    scope: CloudReconciliationScope = CloudReconciliationScope.Unscoped(),
+    reconcileSupersededOnSuccess: Boolean = true,
+    onOperationStarted: (CloudSyncStateTracker.WriteToken) -> Unit = {},
+    onOperationSettled: (CloudSyncStateTracker.WriteToken, WriteOutcome) -> Unit = { _, _ -> },
     onFailure: (Throwable) -> Unit = {},
     block: suspend () -> T
 ): Result<T> {
@@ -253,22 +365,30 @@ suspend fun <T> executeTrackedServerOperation(
         onFailure(err)
         return Result.failure(err)
     }
-    val token = tracker.beginWrite()
+    val token = tracker.beginWrite(scope)
+    onOperationStarted(token)
     return try {
         val value = block()
         if (!isSessionActive()) {
             tracker.discardForeignToken(token)
+            onOperationSettled(token, WriteOutcome.CANCELLED)
             return Result.failure(IllegalStateException("Sesiunea Google s-a schimbat în timpul operației."))
         }
-        tracker.onWriteSuccess(token)
+        val recorded = tracker.onWriteSuccess(token)
+        if (recorded && reconcileSupersededOnSuccess) {
+            tracker.markSupersededByConfirmedScope(scope, token.sessionId)
+        }
+        onOperationSettled(token, if (recorded) WriteOutcome.SUCCEEDED else WriteOutcome.CANCELLED)
         Result.success(value)
     } catch (e: TimeoutCancellationException) {
         if (!currentCoroutineContext().isActive) {
             if (isSessionActive()) tracker.onWriteCancelled(token) else tracker.discardForeignToken(token)
+            onOperationSettled(token, WriteOutcome.CANCELLED)
             throw e
         }
         onFailure(e)
         if (isSessionActive()) tracker.onWriteFailure(token) else tracker.discardForeignToken(token)
+        onOperationSettled(token, WriteOutcome.FAILED)
         Result.failure(e)
     } catch (e: CancellationException) {
         if (isSessionActive()) {
@@ -276,6 +396,7 @@ suspend fun <T> executeTrackedServerOperation(
         } else {
             tracker.discardForeignToken(token)
         }
+        onOperationSettled(token, WriteOutcome.CANCELLED)
         if (!currentCoroutineContext().isActive) {
             throw e
         }
@@ -288,6 +409,7 @@ suspend fun <T> executeTrackedServerOperation(
     } catch (e: Exception) {
         onFailure(e)
         if (isSessionActive()) tracker.onWriteFailure(token) else tracker.discardForeignToken(token)
+        onOperationSettled(token, WriteOutcome.FAILED)
         Result.failure(e)
     }
 }

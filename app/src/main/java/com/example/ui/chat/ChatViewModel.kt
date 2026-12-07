@@ -158,6 +158,7 @@ class ChatViewModel(
     private val activeConversationIdFlow = MutableStateFlow<String?>(null)
     private var generationJob: Job? = null
     private var summarizationJob: Job? = null
+    private var reconciliationJob: Job? = null
     private var initializedDefaultConversation = false
 
     init {
@@ -189,6 +190,9 @@ class ChatViewModel(
                         activeId !in pendingLocalConversationIds
                     ) {
                         resetDeletedActiveConversation(activeId)
+                    }
+                    if (syncCapable.hasPendingReconciliations.value) {
+                        reconcilePendingCloudOperations()
                     }
                 }
             }
@@ -350,6 +354,28 @@ class ChatViewModel(
         _uiState.update { state ->
             if (state.syncError == genericMsg) state.copy(syncError = null) else state
         }
+        reconcilePendingCloudOperations()
+    }
+
+    /**
+     * Triggers a cancellable, non-blocking `Source.SERVER` verification pass for any
+     * previously cancelled/interrupted cloud operations of the active session.
+     * Never executes inside `NonCancellable` and is immediately cancelled during sign-out.
+     */
+    fun reconcilePendingCloudOperations() {
+        val cloud = syncCapable ?: return
+        if (isSigningOut || !cloud.hasPendingReconciliations.value) return
+        if (reconciliationJob?.isActive == true) return
+        reconciliationJob = viewModelScope.launch {
+            if (isSigningOut) return@launch
+            val result = cloud.reconcilePendingOperations(localDatabase)
+            if (result.isFailure && !isSigningOut) {
+                val err = result.exceptionOrNull()
+                if (err != null) {
+                    errorLogger("Cloud reconciliation failed (${LogRedactor.summarizeThrowable(err)})")
+                }
+            }
+        }
     }
 
     private fun mapAsyncWriteErrorResId(operationType: OperationType): Int = when (operationType) {
@@ -414,6 +440,8 @@ class ChatViewModel(
         cancelActiveGeneration()
         summarizationJob?.cancel()
         summarizationJob = null
+        reconciliationJob?.cancel()
+        reconciliationJob = null
         pendingPartialSavesByConversation.values.forEach { it.cancel() }
         pendingPartialSavesByConversation.clear()
         pendingLocalConversationIds.clear()

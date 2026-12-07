@@ -7,9 +7,14 @@ import com.example.data.ai.FirebaseGeminiAiProvider
 import com.example.data.ai.StreamCascadeExecutor
 import com.example.data.repository.CloudDeletionTimeouts
 import com.example.data.repository.CloudOperationInterruptedException
+import com.example.data.repository.CloudOperationReconciler
+import com.example.data.repository.CloudReconciliationScope
 import com.example.data.repository.CloudSyncStateTracker
+import com.example.data.repository.InMemoryPendingReconciliationStore
 import com.example.data.repository.PaginatedCloudDeleter
 import com.example.data.repository.PaginatedCloudMigrationRunner
+import com.example.data.repository.ReconciliationHash
+import com.example.data.repository.ReconciliationOutcome
 import com.example.data.repository.WriteOutcome
 import com.example.data.repository.executeTrackedServerOperation
 import com.example.domain.model.WebGroundingInfo
@@ -96,8 +101,13 @@ class QelionResidualFixesTest {
         assertTrue(tracker.hasUncertainCancellation)
         assertEquals(CloudSyncStatus.SYNCING, tracker.status.value)
 
-        // Fresh authoritative server snapshot with zero pending writes reconciles state -> SYNCED
+        // Generic authoritative server snapshot MUST NOT clear uncertain cancellation (operation-specific only!)
         tracker.onSnapshotMetadata(isFromCache = false, hasPendingWrites = false)
+        assertTrue(tracker.hasUncertainCancellation)
+        assertEquals(CloudSyncStatus.SYNCING, tracker.status.value)
+
+        // Only explicit reconciliation for the exact cancelled token & session transitions to SYNCED
+        assertTrue(tracker.markTokenReconciled(token.id, expectedSessionId = "uid-alice"))
         assertFalse(tracker.hasUncertainCancellation)
         assertEquals(CloudSyncStatus.SYNCED, tracker.status.value)
     }
@@ -107,8 +117,8 @@ class QelionResidualFixesTest {
         val tracker = CloudSyncStateTracker(initialSessionId = "uid-alice")
         tracker.onSnapshotMetadata(isFromCache = false, hasPendingWrites = false)
 
-        val t1 = tracker.beginWrite()
-        val t2 = tracker.beginWrite()
+        val t1 = tracker.beginWrite(CloudReconciliationScope.DeleteMessage("c1", "m1"))
+        val t2 = tracker.beginWrite(CloudReconciliationScope.DeleteMessage("c1", "m2"))
         assertEquals(2, tracker.pendingWriteCount)
 
         assertTrue(tracker.onWriteCancelled(t1))
@@ -120,12 +130,19 @@ class QelionResidualFixesTest {
         assertTrue(tracker.hasUncertainCancellation)
         assertEquals(CloudSyncStatus.SYNCING, tracker.status.value)
 
-        // Finishing t2 brings pending count to 0, still SYNCING until next authoritative server snapshot
+        // Finishing unrelated write t2 brings pending count to 0, still SYNCING until t1 is verified
         assertTrue(tracker.onWriteSuccess(t2))
         assertEquals(0, tracker.pendingWriteCount)
         assertEquals(CloudSyncStatus.SYNCING, tracker.status.value)
 
+        // Generic snapshot still cannot clear t1's pending requirement
         tracker.onSnapshotMetadata(isFromCache = false, hasPendingWrites = false)
+        assertTrue(tracker.hasUncertainCancellation)
+        assertEquals(CloudSyncStatus.SYNCING, tracker.status.value)
+
+        // Authoritative reconciliation of t1 transitions to SYNCED
+        assertTrue(tracker.markTokenReconciled(t1.id, expectedSessionId = "uid-alice"))
+        assertFalse(tracker.hasUncertainCancellation)
         assertEquals(CloudSyncStatus.SYNCED, tracker.status.value)
     }
 
@@ -292,6 +309,681 @@ class QelionResidualFixesTest {
         assertEquals(0, tracker.pendingWriteCount)
         assertFalse(tracker.hasUncertainCancellation)
         assertEquals(CloudSyncStatus.SYNCED, tracker.status.value)
+    }
+
+    @Test
+    fun `A_R1 interrupted deleteConversation is NOT cleared by generic snapshot and requires BOTH empty messages and absent parent doc on server`() = runTest {
+        val tracker = CloudSyncStateTracker(initialSessionId = "uid-alice")
+        tracker.onSnapshotMetadata(isFromCache = false, hasPendingWrites = false)
+        assertEquals(CloudSyncStatus.SYNCED, tracker.status.value)
+
+        val convDocs = mutableSetOf("c1", "c2")
+        val convMessages = mutableMapOf(
+            "c1" to mutableSetOf("m1"),
+            "c2" to mutableSetOf("m9")
+        )
+
+        val cancelResult = executeTrackedServerOperation(
+            tracker = tracker,
+            isSessionActive = { true },
+            scope = CloudReconciliationScope.DeleteConversation("c1")
+        ) {
+            throw CancellationException("Interrupted while deleting c1")
+        }
+        assertTrue(cancelResult.isFailure)
+        assertEquals(1, tracker.pendingReconciliationRequirements.size)
+        val req = tracker.pendingReconciliationRequirements.single()
+        assertEquals(CloudReconciliationScope.DeleteConversation("c1"), req.scope)
+
+        // Unrelated snapshot confirming c2 (or conversations list) MUST NOT clear c1's requirement
+        tracker.onSnapshotMetadata(isFromCache = false, hasPendingWrites = false)
+        assertTrue(tracker.hasUncertainCancellation)
+        assertEquals(CloudSyncStatus.SYNCING, tracker.status.value)
+
+        // 1) Messages still exist on server -> StillPending, parent doc not even required yet
+        val out1 = CloudOperationReconciler.verifyAndApplyToTracker(
+            tracker = tracker,
+            requirement = req,
+            isSessionActive = { true }
+        ) {
+            CloudOperationReconciler.reconcileDeleteConversation(
+                hasMessagesOnServer = { convMessages["c1"].orEmpty().isNotEmpty() },
+                conversationExistsOnServer = { "c1" in convDocs },
+                isSessionActive = { true }
+            )
+        }
+        assertTrue(out1 is ReconciliationOutcome.StillPending)
+        assertTrue(tracker.hasUncertainCancellation)
+        assertEquals(CloudSyncStatus.SYNCING, tracker.status.value)
+
+        // 2) Messages emptied, BUT parent conversation doc c1 STILL exists -> StillPending
+        convMessages["c1"]?.clear()
+        val out2 = CloudOperationReconciler.verifyAndApplyToTracker(
+            tracker = tracker,
+            requirement = req,
+            isSessionActive = { true }
+        ) {
+            CloudOperationReconciler.reconcileDeleteConversation(
+                hasMessagesOnServer = { convMessages["c1"].orEmpty().isNotEmpty() },
+                conversationExistsOnServer = { "c1" in convDocs },
+                isSessionActive = { true }
+            )
+        }
+        assertTrue(out2 is ReconciliationOutcome.StillPending)
+        assertTrue(tracker.hasUncertainCancellation)
+        assertEquals(CloudSyncStatus.SYNCING, tracker.status.value)
+
+        // 3) Parent c1 absent, BUT orphaned message re-appeared -> StillPending
+        convDocs.remove("c1")
+        convMessages["c1"]?.add("m-orphan")
+        val out3 = CloudOperationReconciler.verifyAndApplyToTracker(
+            tracker = tracker,
+            requirement = req,
+            isSessionActive = { true }
+        ) {
+            CloudOperationReconciler.reconcileDeleteConversation(
+                hasMessagesOnServer = { convMessages["c1"].orEmpty().isNotEmpty() },
+                conversationExistsOnServer = { "c1" in convDocs },
+                isSessionActive = { true }
+            )
+        }
+        assertTrue(out3 is ReconciliationOutcome.StillPending)
+        assertEquals(CloudSyncStatus.SYNCING, tracker.status.value)
+
+        // 4) BOTH messages empty AND parent c1 absent on Source.SERVER -> Reconciled -> SYNCED
+        convMessages["c1"]?.clear()
+        val out4 = CloudOperationReconciler.verifyAndApplyToTracker(
+            tracker = tracker,
+            requirement = req,
+            isSessionActive = { true }
+        ) {
+            CloudOperationReconciler.reconcileDeleteConversation(
+                hasMessagesOnServer = { convMessages["c1"].orEmpty().isNotEmpty() },
+                conversationExistsOnServer = { "c1" in convDocs },
+                isSessionActive = { true }
+            )
+        }
+        assertEquals(ReconciliationOutcome.Reconciled, out4)
+        assertFalse(tracker.hasUncertainCancellation)
+        assertTrue(tracker.pendingReconciliationRequirements.isEmpty())
+        assertEquals(CloudSyncStatus.SYNCED, tracker.status.value)
+    }
+
+    @Test
+    fun `A_R2 interrupted deleteAllCloudData during memoryFacts deletion is NOT cleared by empty conversations snapshot`() = runTest {
+        val tracker = CloudSyncStateTracker(initialSessionId = "uid-alice")
+        tracker.onSnapshotMetadata(isFromCache = false, hasPendingWrites = false)
+
+        val conversations = mutableListOf("c1")
+        val memoryFacts = mutableListOf("f1", "f2")
+        var profileExists = true
+        val factsStarted = CompletableDeferred<Unit>()
+
+        val job = launch {
+            executeTrackedServerOperation(
+                tracker = tracker,
+                isSessionActive = { true },
+                scope = CloudReconciliationScope.DeleteAllCloudData
+            ) {
+                PaginatedCloudDeleter.deleteAllCloudUserData<String, String, String>(
+                    conversationIdOf = { it },
+                    messageIdOf = { it },
+                    memoryFactIdOf = { it },
+                    fetchConversationPage = { conversations.take(it) },
+                    fetchMessagePage = { _, _ -> emptyList() },
+                    deleteMessageBatch = { _, _ -> },
+                    deleteConversationDoc = { conversations.remove(it) },
+                    fetchMemoryFactPage = { memoryFacts.take(it) },
+                    deleteMemoryFactBatch = {
+                        factsStarted.complete(Unit)
+                        awaitCancellation()
+                    },
+                    deleteProfileDoc = { profileExists = false }
+                )
+            }
+        }
+        factsStarted.await()
+        job.cancel()
+        job.join()
+
+        // Conversations are NOW empty on the server, while memoryFacts still exist!
+        assertTrue(conversations.isEmpty())
+        assertEquals(listOf("f1", "f2"), memoryFacts)
+        assertTrue(profileExists)
+
+        // Exact bug reproduction: Firestore emits an authoritative EMPTY conversations snapshot.
+        tracker.onSnapshotMetadata(isFromCache = false, hasPendingWrites = false)
+        assertTrue("Empty conversations snapshot MUST NOT clear DeleteAllCloudData uncertainty!", tracker.hasUncertainCancellation)
+        assertEquals(CloudSyncStatus.SYNCING, tracker.status.value)
+
+        // Server verification sees remaining memoryFacts and does NOT even query profile doc yet
+        var profileChecked = false
+        val req = tracker.pendingReconciliationRequirements.single()
+        val pendingOut = CloudOperationReconciler.verifyAndApplyToTracker(
+            tracker = tracker,
+            requirement = req,
+            isSessionActive = { true }
+        ) {
+            CloudOperationReconciler.reconcileDeleteAllCloudData(
+                hasAnyConversationOnServer = { conversations.isNotEmpty() },
+                hasAnyMemoryFactOnServer = { memoryFacts.isNotEmpty() },
+                profileExistsOnServer = {
+                    profileChecked = true
+                    profileExists
+                },
+                isSessionActive = { true }
+            )
+        }
+        assertEquals(ReconciliationOutcome.StillPending("memory_facts_remaining"), pendingOut)
+        assertFalse("Profile check must NOT run while memoryFacts still remain", profileChecked)
+        assertEquals(CloudSyncStatus.SYNCING, tracker.status.value)
+
+        // Once memoryFacts AND profile are removed on server -> Reconciled -> SYNCED
+        memoryFacts.clear()
+        profileExists = false
+        val doneOut = CloudOperationReconciler.verifyAndApplyToTracker(
+            tracker = tracker,
+            requirement = req,
+            isSessionActive = { true }
+        ) {
+            CloudOperationReconciler.reconcileDeleteAllCloudData(
+                hasAnyConversationOnServer = { conversations.isNotEmpty() },
+                hasAnyMemoryFactOnServer = { memoryFacts.isNotEmpty() },
+                profileExistsOnServer = {
+                    profileChecked = true
+                    profileExists
+                },
+                isSessionActive = { true }
+            )
+        }
+        assertTrue(profileChecked)
+        assertEquals(ReconciliationOutcome.Reconciled, doneOut)
+        assertFalse(tracker.hasUncertainCancellation)
+        assertEquals(CloudSyncStatus.SYNCED, tracker.status.value)
+    }
+
+    @Test
+    fun `A_R3 interrupted deleteAllCloudData at final profile deletion requires verifying profile absence after collections`() = runTest {
+        val tracker = CloudSyncStateTracker(initialSessionId = "uid-alice")
+        tracker.onSnapshotMetadata(isFromCache = false, hasPendingWrites = false)
+
+        var profileExists = true
+        val token = tracker.beginWrite(CloudReconciliationScope.DeleteAllCloudData)
+        assertTrue(tracker.onWriteCancelled(token))
+        val req = tracker.pendingReconciliationRequirements.single()
+
+        // Empty conversations + empty memoryFacts are NOT enough while users/{uid} profile exists
+        val checkOrder = mutableListOf<String>()
+        val outWhileProfileExists = CloudOperationReconciler.verifyAndApplyToTracker(
+            tracker = tracker,
+            requirement = req,
+            isSessionActive = { true }
+        ) {
+            CloudOperationReconciler.reconcileDeleteAllCloudData(
+                hasAnyConversationOnServer = {
+                    checkOrder.add("conversations")
+                    false
+                },
+                hasAnyMemoryFactOnServer = {
+                    checkOrder.add("memoryFacts")
+                    false
+                },
+                profileExistsOnServer = {
+                    checkOrder.add("profile")
+                    profileExists
+                },
+                isSessionActive = { true }
+            )
+        }
+        assertEquals(listOf("conversations", "memoryFacts", "profile"), checkOrder)
+        assertEquals(ReconciliationOutcome.StillPending("profile_doc_exists"), outWhileProfileExists)
+        assertTrue(tracker.hasUncertainCancellation)
+        assertEquals(CloudSyncStatus.SYNCING, tracker.status.value)
+
+        // Delete profile doc -> verification succeeds -> SYNCED
+        profileExists = false
+        val outAfterProfileDeleted = CloudOperationReconciler.verifyAndApplyToTracker(
+            tracker = tracker,
+            requirement = req,
+            isSessionActive = { true }
+        ) {
+            CloudOperationReconciler.reconcileDeleteAllCloudData(
+                hasAnyConversationOnServer = { false },
+                hasAnyMemoryFactOnServer = { false },
+                profileExistsOnServer = { profileExists },
+                isSessionActive = { true }
+            )
+        }
+        assertEquals(ReconciliationOutcome.Reconciled, outAfterProfileDeleted)
+        assertFalse(tracker.hasUncertainCancellation)
+        assertEquals(CloudSyncStatus.SYNCED, tracker.status.value)
+    }
+
+    @Test
+    fun `A_R4 interrupted migration keeps Room intact resumes idempotently without duplicates and clears Room only after full server verification`() = runTest {
+        val tracker = CloudSyncStateTracker(initialSessionId = "uid-alice")
+        tracker.onSnapshotMetadata(isFromCache = false, hasPendingWrites = false)
+
+        val localConvs = mutableListOf("c1")
+        val localMsgs = mutableMapOf("c1" to mutableListOf("m1", "m2", "m3", "m4"))
+        val localFacts = mutableListOf("f1", "f2")
+
+        val serverConvs = mutableSetOf<String>()
+        val serverMsgs = mutableMapOf<String, MutableList<String>>("c1" to mutableListOf())
+        val serverFacts = mutableListOf<String>()
+        val profileExists = true
+        var roomCleared = false
+        val batch2Gate = CompletableDeferred<Unit>()
+
+        // 1) Start migration and interrupt between message batch 1 and batch 2
+        val job = launch {
+            executeTrackedServerOperation(
+                tracker = tracker,
+                isSessionActive = { true },
+                scope = CloudReconciliationScope.LocalToCloudMigration
+            ) {
+                PaginatedCloudMigrationRunner.migrateWithoutNPlusOne(
+                    conversations = localConvs,
+                    facts = localFacts,
+                    batchSize = 2,
+                    targetConversationIdOf = { it },
+                    targetMessageIdOf = { it },
+                    targetFactIdOf = { it },
+                    fetchExistingConversationIds = { serverConvs.toSet() },
+                    fetchExistingMessageIds = { cid -> serverMsgs[cid].orEmpty().toSet() },
+                    fetchExistingFactIds = { serverFacts.toSet() },
+                    loadLocalMessages = { cid -> localMsgs[cid].orEmpty() },
+                    writeConversationBatch = { chunk -> serverConvs.addAll(chunk.map { it.first }) },
+                    writeMessageBatch = { cid, chunk ->
+                        val ids = chunk.map { it.first }
+                        if ("m3" in ids) {
+                            batch2Gate.complete(Unit)
+                            awaitCancellation()
+                        }
+                        serverMsgs.getOrPut(cid) { mutableListOf() }.addAll(ids)
+                    },
+                    writeFactBatch = { chunk -> serverFacts.addAll(chunk.map { it.first }) },
+                    clearLocalStorage = { roomCleared = true }
+                )
+            }
+        }
+        batch2Gate.await()
+        job.cancel()
+        job.join()
+
+        assertFalse(roomCleared)
+        assertEquals(listOf("m1", "m2"), serverMsgs["c1"])
+        assertTrue(serverFacts.isEmpty())
+
+        // Generic snapshot cannot clear migration requirement
+        tracker.onSnapshotMetadata(isFromCache = false, hasPendingWrites = false)
+        assertTrue(tracker.hasUncertainCancellation)
+        assertEquals(CloudSyncStatus.SYNCING, tracker.status.value)
+
+        // Verification while m3/m4 & facts are still missing MUST return StillPending & NOT clear Room
+        val req = tracker.pendingReconciliationRequirements.single()
+        val partialCheck = CloudOperationReconciler.verifyAndApplyToTracker(
+            tracker = tracker,
+            requirement = req,
+            isSessionActive = { true }
+        ) {
+            CloudOperationReconciler.reconcileLocalToCloudMigration(
+                profileExistsOnServer = { profileExists },
+                loadLocalConversations = { localConvs },
+                loadLocalMessages = { cid -> localMsgs[cid].orEmpty() },
+                loadLocalFacts = { localFacts },
+                conversationIdOf = { it },
+                messageIdOf = { it },
+                factIdOf = { it },
+                fetchServerConversationIds = { serverConvs.toSet() },
+                fetchServerMessageIds = { cid -> serverMsgs[cid].orEmpty().toSet() },
+                fetchServerFactIds = { serverFacts.toSet() },
+                clearLocalStorage = { roomCleared = true },
+                isSessionActive = { true }
+            )
+        }
+        assertEquals(ReconciliationOutcome.StillPending("messages_missing_on_server"), partialCheck)
+        assertFalse("Room must NOT be cleared while m3/m4 are missing on server", roomCleared)
+        assertEquals(CloudSyncStatus.SYNCING, tracker.status.value)
+
+        // 2) Upload remaining records idempotently (simulate crash right before Room clear)
+        PaginatedCloudMigrationRunner.migrateWithoutNPlusOne(
+            conversations = localConvs,
+            facts = localFacts,
+            batchSize = 2,
+            targetConversationIdOf = { it },
+            targetMessageIdOf = { it },
+            targetFactIdOf = { it },
+            fetchExistingConversationIds = { serverConvs.toSet() },
+            fetchExistingMessageIds = { cid -> serverMsgs[cid].orEmpty().toSet() },
+            fetchExistingFactIds = { serverFacts.toSet() },
+            loadLocalMessages = { cid -> localMsgs[cid].orEmpty() },
+            writeConversationBatch = { chunk -> serverConvs.addAll(chunk.map { it.first }) },
+            writeMessageBatch = { cid, chunk ->
+                serverMsgs.getOrPut(cid) { mutableListOf() }.addAll(chunk.map { it.first })
+            },
+            writeFactBatch = { chunk -> serverFacts.addAll(chunk.map { it.first }) },
+            clearLocalStorage = { /* Simulate crash before Room clear */ }
+        )
+        // Zero duplicates created for m1/m2!
+        assertEquals(listOf("m1", "m2", "m3", "m4"), serverMsgs["c1"])
+        assertEquals(listOf("f1", "f2"), serverFacts)
+        assertFalse(roomCleared)
+
+        // 3) Reconciler now verifies ALL local records exist on server -> clears Room -> SYNCED!
+        val fullCheck = CloudOperationReconciler.verifyAndApplyToTracker(
+            tracker = tracker,
+            requirement = req,
+            isSessionActive = { true }
+        ) {
+            CloudOperationReconciler.reconcileLocalToCloudMigration(
+                profileExistsOnServer = { profileExists },
+                loadLocalConversations = { localConvs },
+                loadLocalMessages = { cid -> localMsgs[cid].orEmpty() },
+                loadLocalFacts = { localFacts },
+                conversationIdOf = { it },
+                messageIdOf = { it },
+                factIdOf = { it },
+                fetchServerConversationIds = { serverConvs.toSet() },
+                fetchServerMessageIds = { cid -> serverMsgs[cid].orEmpty().toSet() },
+                fetchServerFactIds = { serverFacts.toSet() },
+                clearLocalStorage = {
+                    roomCleared = true
+                    localConvs.clear()
+                    localMsgs.clear()
+                    localFacts.clear()
+                },
+                isSessionActive = { true }
+            )
+        }
+        assertEquals(ReconciliationOutcome.Reconciled, fullCheck)
+        assertTrue("Room should be cleared once every local record is confirmed on server", roomCleared)
+        assertFalse(tracker.hasUncertainCancellation)
+        assertEquals(CloudSyncStatus.SYNCED, tracker.status.value)
+    }
+
+    @Test
+    fun `A_R5 two distinct cancelled operations stay independent and SYNCED appears only after BOTH are reconciled`() {
+        val tracker = CloudSyncStateTracker(initialSessionId = "uid-alice")
+        tracker.onSnapshotMetadata(isFromCache = false, hasPendingWrites = false)
+
+        val tConv = tracker.beginWrite(CloudReconciliationScope.DeleteConversation("c1"))
+        val tFact = tracker.beginWrite(CloudReconciliationScope.DeleteMemoryFact("f1"))
+        assertTrue(tracker.onWriteCancelled(tConv))
+        assertTrue(tracker.onWriteCancelled(tFact))
+
+        val reqs = tracker.pendingReconciliationRequirements
+        assertEquals(2, reqs.size)
+        assertNotEquals(reqs[0].id, reqs[1].id)
+        assertEquals(CloudSyncStatus.SYNCING, tracker.status.value)
+
+        // Reconciling #1 (DeleteConversation c1) MUST NOT remove #2 (DeleteMemoryFact f1)
+        assertTrue(tracker.markReconciled(reqs[0].id, expectedSessionId = "uid-alice"))
+        assertEquals(1, tracker.pendingReconciliationRequirements.size)
+        assertEquals(CloudReconciliationScope.DeleteMemoryFact("f1"), tracker.pendingReconciliationRequirements.single().scope)
+        assertTrue(tracker.hasUncertainCancellation)
+        assertEquals(CloudSyncStatus.SYNCING, tracker.status.value)
+
+        // Generic snapshot still cannot drop #2
+        tracker.onSnapshotMetadata(isFromCache = false, hasPendingWrites = false)
+        assertEquals(CloudSyncStatus.SYNCING, tracker.status.value)
+
+        // Reconciling #2 finally reaches SYNCED
+        assertTrue(tracker.markReconciled(reqs[1].id, expectedSessionId = "uid-alice"))
+        assertTrue(tracker.pendingReconciliationRequirements.isEmpty())
+        assertFalse(tracker.hasUncertainCancellation)
+        assertEquals(CloudSyncStatus.SYNCED, tracker.status.value)
+    }
+
+    @Test
+    fun `A_R6 account switch blocks cross-session reconciliation callbacks and isolates persisted scopes per UID`() = runTest {
+        val store = InMemoryPendingReconciliationStore()
+        val tracker = CloudSyncStateTracker(initialSessionId = "uid-alice")
+        tracker.onSnapshotMetadata(isFromCache = false, hasPendingWrites = false)
+
+        val aliceToken = tracker.beginWrite(CloudReconciliationScope.DeleteAllCloudData)
+        assertTrue(tracker.onWriteCancelled(aliceToken))
+        val aliceReq = tracker.pendingReconciliationRequirements.single()
+        store.saveScopes("uid-alice", listOf(aliceReq.scope))
+
+        // Confirmation tagged with Bob's UID cannot reconcile Alice's requirement
+        assertFalse(tracker.markReconciled(aliceReq.id, expectedSessionId = "uid-bob"))
+        assertTrue(tracker.hasUncertainCancellation)
+
+        // Start a verification for Alice that suspends mid-flight while account switches to Bob
+        var activeUid = "uid-alice"
+        val verifyGate = CompletableDeferred<Unit>()
+        var lateOutcome: ReconciliationOutcome? = null
+        val verifyJob = launch {
+            lateOutcome = CloudOperationReconciler.verifyAndApplyToTracker(
+                tracker = tracker,
+                requirement = aliceReq,
+                isSessionActive = { activeUid == "uid-alice" }
+            ) {
+                verifyGate.await()
+                ReconciliationOutcome.Reconciled
+            }
+        }
+        testScheduler.runCurrent()
+
+        // Switch to Bob: Bob has a separate pending requirement of his own
+        activeUid = "uid-bob"
+        tracker.switchSession(newSessionId = "uid-bob")
+        tracker.onSnapshotMetadata(isFromCache = false, hasPendingWrites = false)
+        val bobToken = tracker.beginWrite(CloudReconciliationScope.DeleteConversation("bob-c1"))
+        assertTrue(tracker.onWriteCancelled(bobToken))
+        assertEquals(1, tracker.pendingReconciliationRequirements.size)
+
+        // Restoring Alice's scope into Bob's active session is rejected
+        assertEquals(null, tracker.registerRestoredReconciliation(CloudReconciliationScope.DeleteAllCloudData, "uid-alice"))
+        assertTrue("Bob's persisted store must be empty and isolated from Alice", store.loadScopes("uid-bob").isEmpty())
+        assertEquals(listOf(CloudReconciliationScope.DeleteAllCloudData), store.loadScopes("uid-alice"))
+
+        // Complete Alice's late verification callback -> MUST be discarded as StaleSession without touching Bob!
+        verifyGate.complete(Unit)
+        verifyJob.join()
+        assertEquals(ReconciliationOutcome.StaleSession, lateOutcome)
+        assertEquals(
+            listOf(CloudReconciliationScope.DeleteConversation("bob-c1")),
+            tracker.pendingReconciliationRequirements.map { it.scope }
+        )
+        assertEquals(CloudSyncStatus.SYNCING, tracker.status.value)
+
+        // Simulate app restart back into Alice's account -> Alice's persisted requirement reloads cleanly
+        val aliceRestartTracker = CloudSyncStateTracker(initialSessionId = "uid-alice")
+        store.loadScopes("uid-alice").forEach { aliceRestartTracker.registerRestoredReconciliation(it, "uid-alice") }
+        aliceRestartTracker.onSnapshotMetadata(isFromCache = false, hasPendingWrites = false)
+        assertTrue(aliceRestartTracker.hasUncertainCancellation)
+        assertEquals(CloudSyncStatus.SYNCING, aliceRestartTracker.status.value)
+    }
+
+    @Test
+    fun `A_R7 network errors timeouts and PERMISSION_DENIED during verification NEVER reconcile and cancellation propagates without NonCancellable`() = runTest {
+        val tracker = CloudSyncStateTracker(initialSessionId = "uid-alice")
+        tracker.onSnapshotMetadata(isFromCache = false, hasPendingWrites = false)
+
+        val token = tracker.beginWrite(CloudReconciliationScope.DeleteConversation("c1"))
+        assertTrue(tracker.onWriteCancelled(token))
+        val req = tracker.pendingReconciliationRequirements.single()
+
+        // 1) Network IOException -> Failed (NOT Reconciled)
+        val ioOutcome = CloudOperationReconciler.verifyAndApplyToTracker(
+            tracker = tracker,
+            requirement = req,
+            isSessionActive = { true }
+        ) {
+            CloudOperationReconciler.reconcileDeleteConversation(
+                hasMessagesOnServer = { throw IOException("offline") },
+                conversationExistsOnServer = { false },
+                isSessionActive = { true }
+            )
+        }
+        assertTrue(ioOutcome is ReconciliationOutcome.Failed && !ioOutcome.isPermissionError)
+        assertTrue(tracker.hasUncertainCancellation)
+        assertEquals(CloudSyncStatus.SYNCING, tracker.status.value)
+
+        // 2) TimeoutCancellationException -> Failed (NOT Reconciled)
+        val timeoutOutcome = CloudOperationReconciler.verifyAndApplyToTracker(
+            tracker = tracker,
+            requirement = req,
+            isSessionActive = { true }
+        ) {
+            CloudOperationReconciler.reconcileDeleteConversation(
+                hasMessagesOnServer = {
+                    delay(10_000L)
+                    false
+                },
+                conversationExistsOnServer = { false },
+                timeoutMs = 2_000L,
+                isSessionActive = { true }
+            )
+        }
+        assertTrue(timeoutOutcome is ReconciliationOutcome.Failed && timeoutOutcome.error is TimeoutCancellationException)
+        assertTrue(tracker.hasUncertainCancellation)
+        assertEquals(CloudSyncStatus.SYNCING, tracker.status.value)
+
+        // 3) PERMISSION_DENIED -> Failed with isPermissionError = true (NEVER confused with deleted!)
+        val permOutcome = CloudOperationReconciler.verifyAndApplyToTracker(
+            tracker = tracker,
+            requirement = req,
+            isSessionActive = { true }
+        ) {
+            CloudOperationReconciler.reconcileDeleteConversation(
+                hasMessagesOnServer = { false },
+                conversationExistsOnServer = { throw SecurityException("PERMISSION_DENIED: missing or insufficient permissions") },
+                isSessionActive = { true }
+            )
+        }
+        assertTrue(permOutcome is ReconciliationOutcome.Failed && permOutcome.isPermissionError)
+        assertTrue(tracker.hasUncertainCancellation)
+        assertEquals(CloudSyncStatus.SYNCING, tracker.status.value)
+
+        // 4) Parent coroutine cancellation propagates immediately (no NonCancellable swallowing)
+        var sawCancellation = false
+        val started = CompletableDeferred<Unit>()
+        val cancelJob = launch {
+            try {
+                CloudOperationReconciler.reconcileDeleteConversation(
+                    hasMessagesOnServer = {
+                        started.complete(Unit)
+                        awaitCancellation()
+                    },
+                    conversationExistsOnServer = { false },
+                    isSessionActive = { true }
+                )
+            } catch (e: CancellationException) {
+                sawCancellation = true
+                throw e
+            }
+        }
+        started.await()
+        cancelJob.cancel()
+        cancelJob.join()
+        assertTrue(sawCancellation)
+        assertTrue(tracker.hasUncertainCancellation)
+    }
+
+    @Test
+    fun `A_R8 cancelled async write Task verifies exact target document supersedes same target only and serializes without plaintext`() = runTest {
+        val tracker = CloudSyncStateTracker(initialSessionId = "uid-alice")
+        tracker.onSnapshotMetadata(isFromCache = false, hasPendingWrites = false)
+
+        val secretTitle = "Secret Plan Alpha 42"
+        val renameScope = CloudReconciliationScope.RenameConversation(
+            conversationId = "c1",
+            expectedTitleHash = ReconciliationHash.sha256Hex(secretTitle),
+            expectedClientUpdatedAt = 2_000L
+        )
+        val factScope = CloudReconciliationScope.SaveMemoryFact(
+            factId = "f1",
+            expectedKeyHash = ReconciliationHash.sha256Hex("secret_key"),
+            expectedValueHash = ReconciliationHash.sha256Hex("secret_value_private"),
+            expectedClientUpdatedAt = 2_500L
+        )
+
+        // Simulate two cancelled Play Services async write Tasks
+        val renameToken = tracker.beginWrite(renameScope)
+        val factToken = tracker.beginWrite(factScope)
+        assertTrue(tracker.onWriteCancelled(renameToken))
+        assertTrue(tracker.onWriteCancelled(factToken))
+
+        // Generic snapshot does NOT treat cancelled async Tasks as confirmed
+        tracker.onSnapshotMetadata(isFromCache = false, hasPendingWrites = false)
+        assertEquals(2, tracker.pendingReconciliationRequirements.size)
+        assertEquals(CloudSyncStatus.SYNCING, tracker.status.value)
+
+        // Server still has old title -> StillPending
+        var serverTitle = "Old Title"
+        var serverUpdatedAt = 1_000L
+        val renameReq = tracker.pendingReconciliationRequirements.first { it.scope == renameScope }
+        val mismatchOut = CloudOperationReconciler.verifyAndApplyToTracker(
+            tracker = tracker,
+            requirement = renameReq,
+            isSessionActive = { true }
+        ) {
+            CloudOperationReconciler.reconcileAsyncDocumentWrite(
+                verifyResourceMatchesExpected = {
+                    ReconciliationHash.sha256Hex(serverTitle) == renameScope.expectedTitleHash &&
+                        serverUpdatedAt >= renameScope.expectedClientUpdatedAt
+                },
+                isSessionActive = { true }
+            )
+        }
+        assertTrue(mismatchOut is ReconciliationOutcome.StillPending)
+        assertEquals(2, tracker.pendingReconciliationRequirements.size)
+
+        // Subsequent server-confirmed rename on the SAME conversation supersedes c1's cancelled rename,
+        // WITHOUT affecting unrelated memory fact f1!
+        val newerRename = CloudReconciliationScope.RenameConversation(
+            conversationId = "c1",
+            expectedTitleHash = ReconciliationHash.sha256Hex("Final Title"),
+            expectedClientUpdatedAt = 3_000L
+        )
+        assertEquals(1, tracker.markSupersededByConfirmedScope(newerRename, expectedSessionId = "uid-alice"))
+        assertEquals(listOf(factScope), tracker.pendingReconciliationRequirements.map { it.scope })
+        assertEquals(CloudSyncStatus.SYNCING, tracker.status.value)
+
+        // Authoritative server read confirming memory fact f1 matches -> Reconciled -> SYNCED
+        val factReq = tracker.pendingReconciliationRequirements.single()
+        val matchOut = CloudOperationReconciler.verifyAndApplyToTracker(
+            tracker = tracker,
+            requirement = factReq,
+            isSessionActive = { true }
+        ) {
+            CloudOperationReconciler.reconcileAsyncDocumentWrite(
+                verifyResourceMatchesExpected = { true },
+                isSessionActive = { true }
+            )
+        }
+        assertEquals(ReconciliationOutcome.Reconciled, matchOut)
+        assertEquals(CloudSyncStatus.SYNCED, tracker.status.value)
+
+        // Privacy-safe serialization round-trip across ALL concrete scope variants
+        val allScopes = listOf(
+            CloudReconciliationScope.DeleteConversation("conv-1"),
+            CloudReconciliationScope.DeleteAllCloudData,
+            CloudReconciliationScope.LocalToCloudMigration,
+            CloudReconciliationScope.CreateConversation("conv-2", 123456L),
+            renameScope,
+            CloudReconciliationScope.UpdateConversationSummary("conv-2", ReconciliationHash.sha256Hex("private summary")),
+            CloudReconciliationScope.UpdateConversationSummary("conv-2", null),
+            CloudReconciliationScope.SaveMessage("conv-2", "msg-1", 987654L),
+            CloudReconciliationScope.DeleteMessage("conv-2", "msg-1"),
+            factScope,
+            CloudReconciliationScope.DeleteMemoryFact("f1"),
+            CloudReconciliationScope.SyncUserPreferences("LAST_CONVERSATION", true)
+        )
+        for (scope in allScopes) {
+            val raw = scope.serialize()
+            assertFalse("Serialized scope must NEVER leak plaintext title", raw.contains(secretTitle))
+            assertFalse("Serialized scope must NEVER leak plaintext fact value", raw.contains("secret_value_private"))
+            assertFalse("Serialized scope must NEVER leak plaintext summary", raw.contains("private summary"))
+            assertEquals(scope, CloudReconciliationScope.deserialize(raw))
+        }
+        // Malformed serialized payloads are rejected safely
+        assertEquals(null, CloudReconciliationScope.deserialize("v2|del_all"))
+        assertEquals(null, CloudReconciliationScope.deserialize("v1|rename_conv|c1|not-a-sha256|100"))
+        assertEquals(null, CloudReconciliationScope.deserialize("garbage"))
     }
 
     // =========================================================================
@@ -546,7 +1238,11 @@ class QelionResidualFixesTest {
         val c2Started = CompletableDeferred<Unit>()
 
         val firstJob = launch {
-            executeTrackedServerOperation(tracker = tracker, isSessionActive = { true }) {
+            executeTrackedServerOperation(
+                tracker = tracker,
+                isSessionActive = { true },
+                scope = CloudReconciliationScope.DeleteAllCloudData
+            ) {
                 PaginatedCloudDeleter.deleteAllCloudUserData(
                     conversationPageSize = 10,
                     messagePageSize = 2,
@@ -592,8 +1288,17 @@ class QelionResidualFixesTest {
         assertTrue(tracker.hasUncertainCancellation)
         assertEquals(CloudSyncStatus.SYNCING, tracker.status.value)
 
-        // Resume and finish cleanly
-        val resumeResult = executeTrackedServerOperation(tracker = tracker, isSessionActive = { true }) {
+        // Generic snapshot before resume finishes MUST NOT clear uncertainty
+        tracker.onSnapshotMetadata(isFromCache = false, hasPendingWrites = false)
+        assertTrue(tracker.hasUncertainCancellation)
+        assertEquals(CloudSyncStatus.SYNCING, tracker.status.value)
+
+        // Resume and finish cleanly with the same DeleteAllCloudData scope -> supersedes cancelled op -> SYNCED
+        val resumeResult = executeTrackedServerOperation(
+            tracker = tracker,
+            isSessionActive = { true },
+            scope = CloudReconciliationScope.DeleteAllCloudData
+        ) {
             PaginatedCloudDeleter.deleteAllCloudUserData(
                 conversationPageSize = 10,
                 messagePageSize = 2,
@@ -612,8 +1317,7 @@ class QelionResidualFixesTest {
         }
         assertTrue(resumeResult.isSuccess)
         assertTrue(profileDeleted && convs.isEmpty() && facts.isEmpty())
-        // Reconciles to SYNCED only once authoritative server snapshot confirms post-cancellation state
-        tracker.onSnapshotMetadata(isFromCache = false, hasPendingWrites = false)
+        assertFalse(tracker.hasUncertainCancellation)
         assertEquals(CloudSyncStatus.SYNCED, tracker.status.value)
     }
 
