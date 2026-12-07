@@ -14,9 +14,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.retryWhen
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withTimeout
 import java.io.IOException
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Deterministic message ordering: ascending creation timestamp with document ID tie-breaker
@@ -24,6 +25,25 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 val MESSAGE_DETERMINISTIC_COMPARATOR: Comparator<ChatMessage> =
     compareBy<ChatMessage> { it.createdAt }.thenBy { it.id }
+
+/**
+ * Terminal or active lifecycle outcome for a single [CloudSyncStateTracker.WriteToken].
+ */
+enum class WriteOutcome {
+    PENDING,
+    SUCCEEDED,
+    FAILED,
+    CANCELLED
+}
+
+/**
+ * Raised when a cloud operation is interrupted/cancelled externally while the calling coroutine
+ * remains active, indicating that server-side state may be only partially applied.
+ */
+class CloudOperationInterruptedException(
+    message: String,
+    cause: Throwable? = null
+) : IllegalStateException(message, cause)
 
 /**
  * Pure, thread-safe tracker for [CloudSyncStatus] combining Firestore `SnapshotMetadata`
@@ -36,21 +56,39 @@ val MESSAGE_DETERMINISTIC_COMPARATOR: Comparator<ChatMessage> =
  * 4. Completing a single write does NOT report [CloudSyncStatus.SYNCED] while other writes
  *    remain in flight (`pendingWrites > 0`).
  * 5. Write or stream errors surface [CloudSyncStatus.ERROR].
- * 6. [CloudSyncStatus.SYNCED] requires server confirmation (`!isFromCache && !hasPendingWrites`)
- *    and zero pending writes and zero active errors.
- * 7. `pendingWrites` never goes negative.
- * 8. Each [WriteToken] can be finalized at most once (`AtomicBoolean`).
+ * 6. Cancelled writes ([onWriteCancelled]) decrement `pendingWrites` without recording success
+ *    and mark state as uncertain (`hasUncertainCancellation == true`), blocking [CloudSyncStatus.SYNCED]
+ *    until a subsequent authoritative server snapshot (`!isFromCache && !hasPendingWrites`)
+ *    confirms the live server state with zero writes in flight.
+ * 7. [CloudSyncStatus.SYNCED] requires server confirmation (`!isFromCache && !hasPendingWrites`),
+ *    zero pending writes, zero active errors, and zero unreconciled cancellations.
+ * 8. `pendingWrites` never goes negative.
+ * 9. Each [WriteToken] can be finalized at most once ([AtomicReference.compareAndSet]).
+ * 10. Tokens bound to a previous session ID cannot mutate a newly switched session.
  */
 class CloudSyncStateTracker(
-    initialStatus: CloudSyncStatus = CloudSyncStatus.SYNCING
+    initialStatus: CloudSyncStatus = CloudSyncStatus.SYNCING,
+    initialSessionId: String? = null
 ) {
-    class WriteToken internal constructor(val id: Long) {
-        private val finished = AtomicBoolean(false)
-        internal fun claimCompletion(): Boolean = finished.compareAndSet(false, true)
-        fun isCompleted(): Boolean = finished.get()
+    class WriteToken internal constructor(
+        val id: Long,
+        val sessionId: String?
+    ) {
+        private val state = AtomicReference(WriteOutcome.PENDING)
+
+        val outcome: WriteOutcome
+            get() = state.get()
+
+        internal fun claimCompletion(target: WriteOutcome): Boolean {
+            require(target != WriteOutcome.PENDING) { "Target outcome must be terminal" }
+            return state.compareAndSet(WriteOutcome.PENDING, target)
+        }
+
+        fun isCompleted(): Boolean = state.get() != WriteOutcome.PENDING
     }
 
     private val lock = Any()
+    private var activeSessionId: String? = initialSessionId
     private var nextTokenId: Long = 0L
     private var pendingWrites: Int = 0
     private var hasReceivedServerSnapshot: Boolean = false
@@ -58,6 +96,7 @@ class CloudSyncStateTracker(
     private var lastSnapshotHasPendingWrites: Boolean = false
     private var hasWriteError: Boolean = false
     private var hasStreamError: Boolean = false
+    private var hasUncertainCancelledWrite: Boolean = false
 
     private val _status = MutableStateFlow(initialStatus)
     val status: StateFlow<CloudSyncStatus> = _status.asStateFlow()
@@ -65,32 +104,92 @@ class CloudSyncStateTracker(
     val pendingWriteCount: Int
         get() = synchronized(lock) { pendingWrites }
 
+    val hasUncertainCancellation: Boolean
+        get() = synchronized(lock) { hasUncertainCancelledWrite }
+
+    val currentSessionId: String?
+        get() = synchronized(lock) { activeSessionId }
+
+    /**
+     * Resets tracker state for a new user session so any in-flight [WriteToken] created under
+     * the prior session becomes foreign and can never alter the new session's counters or status.
+     */
+    fun switchSession(
+        newSessionId: String?,
+        initialStatus: CloudSyncStatus = CloudSyncStatus.SYNCING
+    ) {
+        synchronized(lock) {
+            activeSessionId = newSessionId
+            pendingWrites = 0
+            hasReceivedServerSnapshot = false
+            lastSnapshotFromCache = true
+            lastSnapshotHasPendingWrites = false
+            hasWriteError = false
+            hasStreamError = false
+            hasUncertainCancelledWrite = false
+            _status.value = initialStatus
+        }
+    }
+
     fun beginWrite(): WriteToken = synchronized(lock) {
         pendingWrites += 1
         hasWriteError = false
         nextTokenId += 1L
+        val session = activeSessionId
         recomputeLocked()
-        WriteToken(nextTokenId)
+        WriteToken(id = nextTokenId, sessionId = session)
     }
 
-    fun onWriteSuccess(token: WriteToken): Boolean {
-        if (!token.claimCompletion()) return false
-        synchronized(lock) {
-            pendingWrites = (pendingWrites - 1).coerceAtLeast(0)
-            recomputeLocked()
+    fun onWriteSuccess(token: WriteToken): Boolean = synchronized(lock) {
+        if (token.sessionId != activeSessionId) {
+            token.claimCompletion(WriteOutcome.CANCELLED)
+            return false
         }
-        return true
+        if (!token.claimCompletion(WriteOutcome.SUCCEEDED)) return false
+        pendingWrites = (pendingWrites - 1).coerceAtLeast(0)
+        recomputeLocked()
+        true
     }
 
-    fun onWriteFailure(token: WriteToken): Boolean {
-        if (!token.claimCompletion()) return false
-        synchronized(lock) {
-            pendingWrites = (pendingWrites - 1).coerceAtLeast(0)
-            hasWriteError = true
-            recomputeLocked()
+    fun onWriteFailure(token: WriteToken): Boolean = synchronized(lock) {
+        if (token.sessionId != activeSessionId) {
+            token.claimCompletion(WriteOutcome.CANCELLED)
+            return false
         }
-        return true
+        if (!token.claimCompletion(WriteOutcome.FAILED)) return false
+        pendingWrites = (pendingWrites - 1).coerceAtLeast(0)
+        hasWriteError = true
+        recomputeLocked()
+        true
     }
+
+    /**
+     * Finalizes a cancelled write without recording it as succeeded.
+     *
+     * Decrements `pendingWrites` immediately (preventing stuck counters), leaves the token
+     * terminal with [WriteOutcome.CANCELLED] (preventing double finalization), and marks the
+     * session's server state as uncertain so [CloudSyncStatus.SYNCED] is NOT emitted until a
+     * fresh authoritative server snapshot (`!isFromCache && !hasPendingWrites`) confirms state
+     * after all pending writes settle.
+     */
+    fun onWriteCancelled(token: WriteToken): Boolean = synchronized(lock) {
+        if (token.sessionId != activeSessionId) {
+            token.claimCompletion(WriteOutcome.CANCELLED)
+            return false
+        }
+        if (!token.claimCompletion(WriteOutcome.CANCELLED)) return false
+        pendingWrites = (pendingWrites - 1).coerceAtLeast(0)
+        hasUncertainCancelledWrite = true
+        recomputeLocked()
+        true
+    }
+
+    /**
+     * Marks a token from a superseded/inactive session as [WriteOutcome.CANCELLED] without
+     * mutating counters, error flags, or [status] on this tracker.
+     */
+    fun discardForeignToken(token: WriteToken): Boolean =
+        token.claimCompletion(WriteOutcome.CANCELLED)
 
     fun onSnapshotMetadata(isFromCache: Boolean, hasPendingWrites: Boolean) {
         synchronized(lock) {
@@ -99,6 +198,9 @@ class CloudSyncStateTracker(
             if (!isFromCache) {
                 hasReceivedServerSnapshot = true
                 hasStreamError = false
+                if (!hasPendingWrites && pendingWrites == 0) {
+                    hasUncertainCancelledWrite = false
+                }
             }
             recomputeLocked()
         }
@@ -122,10 +224,71 @@ class CloudSyncStateTracker(
         _status.value = when {
             hasWriteError || hasStreamError -> CloudSyncStatus.ERROR
             pendingWrites > 0 -> CloudSyncStatus.SYNCING
+            hasUncertainCancelledWrite -> CloudSyncStatus.SYNCING
             !hasReceivedServerSnapshot -> CloudSyncStatus.SYNCING
             lastSnapshotFromCache || lastSnapshotHasPendingWrites -> CloudSyncStatus.SYNCING
             else -> CloudSyncStatus.SYNCED
         }
+    }
+}
+
+/**
+ * Runs a server-confirmed write/delete/migration [block] with strict [CloudSyncStateTracker]
+ * accounting, session-switch isolation, and proper cancellation handling:
+ * - Never calls [CloudSyncStateTracker.onWriteSuccess] when cancelled or after a session switch.
+ * - Rethrows [CancellationException] when the calling coroutine itself is cancelled, after
+ *   calling [CloudSyncStateTracker.onWriteCancelled] (or discarding the token if the session changed).
+ * - Converts an external Task cancellation on an still-active coroutine into
+ *   `Result.failure(CloudOperationInterruptedException)` so callers never mistake an interrupted
+ *   partial mutation for complete success.
+ */
+suspend fun <T> executeTrackedServerOperation(
+    tracker: CloudSyncStateTracker,
+    isSessionActive: () -> Boolean,
+    onFailure: (Throwable) -> Unit = {},
+    block: suspend () -> T
+): Result<T> {
+    if (!isSessionActive()) {
+        val err = IllegalStateException("Sesiunea Google s-a schimbat.")
+        onFailure(err)
+        return Result.failure(err)
+    }
+    val token = tracker.beginWrite()
+    return try {
+        val value = block()
+        if (!isSessionActive()) {
+            tracker.discardForeignToken(token)
+            return Result.failure(IllegalStateException("Sesiunea Google s-a schimbat în timpul operației."))
+        }
+        tracker.onWriteSuccess(token)
+        Result.success(value)
+    } catch (e: TimeoutCancellationException) {
+        if (!currentCoroutineContext().isActive) {
+            if (isSessionActive()) tracker.onWriteCancelled(token) else tracker.discardForeignToken(token)
+            throw e
+        }
+        onFailure(e)
+        if (isSessionActive()) tracker.onWriteFailure(token) else tracker.discardForeignToken(token)
+        Result.failure(e)
+    } catch (e: CancellationException) {
+        if (isSessionActive()) {
+            tracker.onWriteCancelled(token)
+        } else {
+            tracker.discardForeignToken(token)
+        }
+        if (!currentCoroutineContext().isActive) {
+            throw e
+        }
+        val interrupted = CloudOperationInterruptedException(
+            message = "Operația cloud a fost întreruptă; modificările pot fi aplicate parțial pe server.",
+            cause = e
+        )
+        onFailure(interrupted)
+        Result.failure(interrupted)
+    } catch (e: Exception) {
+        onFailure(e)
+        if (isSessionActive()) tracker.onWriteFailure(token) else tracker.discardForeignToken(token)
+        Result.failure(e)
     }
 }
 
@@ -229,11 +392,44 @@ object FirestoreStreamRetryPolicy {
 }
 
 /**
+ * Independent per-operation network timeouts for server-confirmed cloud deletions.
+ *
+ * Every individual read, batch commit, and document deletion enforces its own timeout;
+ * no single short timeout is ever wrapped around an entire multi-conversation page loop.
+ */
+data class CloudDeletionTimeouts(
+    val conversationPageReadTimeoutMs: Long = PaginatedCloudDeleter.DEFAULT_PAGE_READ_TIMEOUT_MS,
+    val messagePageReadTimeoutMs: Long = PaginatedCloudDeleter.DEFAULT_PAGE_READ_TIMEOUT_MS,
+    val messageBatchCommitTimeoutMs: Long = PaginatedCloudDeleter.DEFAULT_BATCH_COMMIT_TIMEOUT_MS,
+    val conversationDeleteTimeoutMs: Long = PaginatedCloudDeleter.DEFAULT_DOC_DELETE_TIMEOUT_MS,
+    val memoryFactPageReadTimeoutMs: Long = PaginatedCloudDeleter.DEFAULT_PAGE_READ_TIMEOUT_MS,
+    val memoryFactBatchCommitTimeoutMs: Long = PaginatedCloudDeleter.DEFAULT_BATCH_COMMIT_TIMEOUT_MS,
+    val profileDeleteTimeoutMs: Long = PaginatedCloudDeleter.DEFAULT_DOC_DELETE_TIMEOUT_MS
+) {
+    init {
+        require(conversationPageReadTimeoutMs > 0) { "conversationPageReadTimeoutMs must be positive" }
+        require(messagePageReadTimeoutMs > 0) { "messagePageReadTimeoutMs must be positive" }
+        require(messageBatchCommitTimeoutMs > 0) { "messageBatchCommitTimeoutMs must be positive" }
+        require(conversationDeleteTimeoutMs > 0) { "conversationDeleteTimeoutMs must be positive" }
+        require(memoryFactPageReadTimeoutMs > 0) { "memoryFactPageReadTimeoutMs must be positive" }
+        require(memoryFactBatchCommitTimeoutMs > 0) { "memoryFactBatchCommitTimeoutMs must be positive" }
+        require(profileDeleteTimeoutMs > 0) { "profileDeleteTimeoutMs must be positive" }
+    }
+}
+
+data class CloudDeletionSummary(
+    val conversationsDeleted: Int,
+    val messagesDeleted: Int,
+    val memoryFactsDeleted: Int,
+    val profileDeleted: Boolean
+)
+
+/**
  * Pure paginated deletion helper used by `deleteConversation` and `deleteAllCloudData`.
  *
- * Reads pages directly from the server, deletes each page inside a confirmed batch,
- * re-queries until the collection returns empty, and guards against infinite loops if
- * the backend repeatedly returns identical document IDs.
+ * Reads pages directly from the server, deletes each page inside a confirmed batch with its own
+ * individual timeout, re-queries until the collection returns empty on the server, and guards
+ * against infinite loops if the backend repeatedly returns identical document IDs.
  */
 object PaginatedCloudDeleter {
     const val DEFAULT_MESSAGE_PAGE_SIZE = 400
@@ -241,11 +437,22 @@ object PaginatedCloudDeleter {
     const val DEFAULT_FACT_PAGE_SIZE = 400
     const val DEFAULT_PAGE_READ_TIMEOUT_MS = 15_000L
     const val DEFAULT_BATCH_COMMIT_TIMEOUT_MS = 20_000L
+    const val DEFAULT_DOC_DELETE_TIMEOUT_MS = 15_000L
 
+    /**
+     * Deletes a single flat collection in pages where [deleteBatch] performs ONE batch commit.
+     * After deleting a page, always re-queries [fetchNextPage] and exits ONLY when an empty page
+     * is returned (verifying on the server that no documents remain).
+     *
+     * Do NOT nest multi-page subcollection loops inside [deleteBatch]; use
+     * [deleteAllCloudUserData] for parent-child hierarchical deletions so each network call gets
+     * its own independent timeout.
+     */
     suspend fun <T> deleteAllInPages(
         pageSize: Int,
         readTimeoutMs: Long = DEFAULT_PAGE_READ_TIMEOUT_MS,
         commitTimeoutMs: Long = DEFAULT_BATCH_COMMIT_TIMEOUT_MS,
+        ensureActiveSession: () -> Unit = {},
         idOf: (T) -> String,
         fetchNextPage: suspend (limit: Int) -> List<T>,
         deleteBatch: suspend (List<T>) -> Unit
@@ -256,6 +463,7 @@ object PaginatedCloudDeleter {
 
         while (true) {
             currentCoroutineContext().ensureActive()
+            ensureActiveSession()
             val page = withTimeout(readTimeoutMs) { fetchNextPage(pageSize) }
             if (page.isEmpty()) {
                 return totalDeleted
@@ -264,10 +472,119 @@ object PaginatedCloudDeleter {
             if (previousPageIds != null && currentIds == previousPageIds) {
                 throw IllegalStateException("Paginated deletion made no progress; remaining documents could not be removed.")
             }
+            currentCoroutineContext().ensureActive()
+            ensureActiveSession()
             withTimeout(commitTimeoutMs) { deleteBatch(page) }
             totalDeleted += page.size
             previousPageIds = currentIds
         }
+    }
+
+    /**
+     * Deletes all cloud user data with **strict per-operation timeouts** (no outer timeout across
+     * multiple conversations or message pages) and **mandatory parent-child ordering**:
+     *
+     * 1. Fetch a page of conversations from the server (`conversationPageReadTimeoutMs`).
+     * 2. For each conversation in the page:
+     *    a. Delete all its messages in pages (`messagePageReadTimeoutMs` / `messageBatchCommitTimeoutMs`)
+     *       and confirm on the server that the `messages` subcollection returns empty.
+     *    b. Delete that conversation's parent document (`conversationDeleteTimeoutMs`).
+     *    c. Proceed to the next conversation.
+     * 3. Repeat step 1 until the conversations collection returns empty (with duplicate-page progress guard).
+     * 4. Delete all memory facts in pages (`memoryFactPageReadTimeoutMs` / `memoryFactBatchCommitTimeoutMs`).
+     * 5. Delete the user profile document last (`profileDeleteTimeoutMs`).
+     *
+     * Safe to resume after any failure or cancellation: previously deleted messages and
+     * conversations are already absent on the server, and any conversation whose messages failed
+     * to drain keeps its parent document intact until the next attempt finishes draining it.
+     */
+    suspend fun <C, M, F> deleteAllCloudUserData(
+        conversationPageSize: Int = DEFAULT_CONVERSATION_PAGE_SIZE,
+        messagePageSize: Int = DEFAULT_MESSAGE_PAGE_SIZE,
+        memoryFactPageSize: Int = DEFAULT_FACT_PAGE_SIZE,
+        timeouts: CloudDeletionTimeouts = CloudDeletionTimeouts(),
+        ensureActiveSession: () -> Unit = {},
+        conversationIdOf: (C) -> String,
+        messageIdOf: (M) -> String,
+        memoryFactIdOf: (F) -> String,
+        fetchConversationPage: suspend (limit: Int) -> List<C>,
+        fetchMessagePage: suspend (conversation: C, limit: Int) -> List<M>,
+        deleteMessageBatch: suspend (conversation: C, page: List<M>) -> Unit,
+        deleteConversationDoc: suspend (conversation: C) -> Unit,
+        fetchMemoryFactPage: suspend (limit: Int) -> List<F>,
+        deleteMemoryFactBatch: suspend (page: List<F>) -> Unit,
+        deleteProfileDoc: suspend () -> Unit
+    ): CloudDeletionSummary {
+        require(conversationPageSize > 0) { "conversationPageSize must be positive" }
+        var totalConversationsDeleted = 0
+        var totalMessagesDeleted = 0
+        var previousConversationPageIds: Set<String>? = null
+
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            ensureActiveSession()
+            val convPage = withTimeout(timeouts.conversationPageReadTimeoutMs) {
+                fetchConversationPage(conversationPageSize)
+            }
+            if (convPage.isEmpty()) {
+                break
+            }
+            val currentConvIds = convPage.mapTo(HashSet(convPage.size), conversationIdOf)
+            if (previousConversationPageIds != null && currentConvIds == previousConversationPageIds) {
+                throw IllegalStateException("Paginated conversation deletion made no progress; remaining conversations could not be removed.")
+            }
+
+            for (conv in convPage) {
+                currentCoroutineContext().ensureActive()
+                ensureActiveSession()
+
+                // 1) Drain every message page & re-verify empty subcollection on server.
+                totalMessagesDeleted += deleteAllInPages(
+                    pageSize = messagePageSize,
+                    readTimeoutMs = timeouts.messagePageReadTimeoutMs,
+                    commitTimeoutMs = timeouts.messageBatchCommitTimeoutMs,
+                    ensureActiveSession = ensureActiveSession,
+                    idOf = messageIdOf,
+                    fetchNextPage = { limit -> fetchMessagePage(conv, limit) },
+                    deleteBatch = { msgPage -> deleteMessageBatch(conv, msgPage) }
+                )
+
+                // 2) Only after server confirms messages subcollection is empty, delete parent doc.
+                currentCoroutineContext().ensureActive()
+                ensureActiveSession()
+                withTimeout(timeouts.conversationDeleteTimeoutMs) {
+                    deleteConversationDoc(conv)
+                }
+                totalConversationsDeleted += 1
+            }
+
+            previousConversationPageIds = currentConvIds
+        }
+
+        // 3) Drain memory facts in pages with their own independent read/commit timeouts.
+        val totalFactsDeleted = deleteAllInPages(
+            pageSize = memoryFactPageSize,
+            readTimeoutMs = timeouts.memoryFactPageReadTimeoutMs,
+            commitTimeoutMs = timeouts.memoryFactBatchCommitTimeoutMs,
+            ensureActiveSession = ensureActiveSession,
+            idOf = memoryFactIdOf,
+            fetchNextPage = fetchMemoryFactPage,
+            deleteBatch = deleteMemoryFactBatch
+        )
+
+        // 4) Delete the user profile document last.
+        currentCoroutineContext().ensureActive()
+        ensureActiveSession()
+        withTimeout(timeouts.profileDeleteTimeoutMs) {
+            deleteProfileDoc()
+        }
+
+        return CloudDeletionSummary(
+            conversationsDeleted = totalConversationsDeleted,
+            messagesDeleted = totalMessagesDeleted,
+            memoryFactsDeleted = totalFactsDeleted,
+            profileDeleted = true
+        )
     }
 }
 

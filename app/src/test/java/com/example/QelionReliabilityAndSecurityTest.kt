@@ -853,32 +853,32 @@ class QelionReliabilityAndSecurityTest {
     }
 
     // -------------------------------------------------------------------------
-    // 6d. Total 40-second first-chunk cascade timeout
+    // 6d. Total 60-second first-chunk cascade timeout
     // -------------------------------------------------------------------------
 
     @Test
-    fun `cascade enforces 40s total cap until first non-empty text chunk and ignores grounding-only chunks`() = runTest {
+    fun `cascade enforces 60s total cap until first non-empty text chunk and ignores grounding-only chunks`() = runTest {
         val attempted = mutableListOf<String>()
         var timedOutException: CascadeFirstChunkTimeoutException? = null
 
         try {
             StreamCascadeExecutor.executeChunks(
                 candidates = listOf(
-                    CascadeChunkCandidate("m1", 18_000L) {
+                    CascadeChunkCandidate("m1", 22_000L) {
                         flow {
-                            // Grounding-only chunk must NOT cancel the 40s first-text timeout!
+                            // Grounding-only chunk must NOT cancel the 60s first-text timeout!
                             delay(2_000L)
                             emit(AiStreamChunk(text = null, grounding = WebGroundingInfo(webSearchQueries = listOf("q"))))
-                            delay(60_000L)
+                            delay(80_000L)
                         }
                     },
-                    CascadeChunkCandidate("m2", 18_000L) {
-                        flow { delay(60_000L) }
+                    CascadeChunkCandidate("m2", 22_000L) {
+                        flow { delay(80_000L) }
                     },
-                    CascadeChunkCandidate("m3", 18_000L) {
-                        flow { delay(60_000L) }
+                    CascadeChunkCandidate("m3", 22_000L) {
+                        flow { delay(80_000L) }
                     },
-                    CascadeChunkCandidate("m4", 18_000L) {
+                    CascadeChunkCandidate("m4", 22_000L) {
                         flow { emit(AiStreamChunk(text = "Nu trebuie apelat")) }
                     }
                 ),
@@ -895,13 +895,13 @@ class QelionReliabilityAndSecurityTest {
         assertNotNull(timedOutException)
         val timeoutError = requireNotNull(timedOutException)
         assertEquals(FirebaseGeminiAiProvider.TOTAL_FIRST_CHUNK_TIMEOUT_MS, timeoutError.timeoutMs)
-        assertEquals(50_000L, timeoutError.timeoutMs)
-        assertEquals(50_000L, currentTime)
+        assertEquals(60_000L, timeoutError.timeoutMs)
+        assertEquals(60_000L, currentTime)
         assertEquals(listOf("m1", "m2", "m3"), attempted)
     }
 
     @Test
-    fun `once first non-empty text chunk arrives before 40s only inactivity timeout applies and summary stays 20s`() = runTest {
+    fun `once first non-empty text chunk arrives before 60s only inactivity timeout applies and summary stays 20s`() = runTest {
         val result = StreamCascadeExecutor.executeChunks(
             candidates = listOf(
                 CascadeChunkCandidate("m1", 18_000L) {
@@ -909,7 +909,7 @@ class QelionReliabilityAndSecurityTest {
                 },
                 CascadeChunkCandidate("m2", 18_000L) {
                     flow {
-                        delay(17_000L) // t = 35_000ms (before 40s cap!)
+                        delay(17_000L) // t = 35_000ms (before 60s cap!)
                         emit(AiStreamChunk(text = "Unu "))
                         delay(15_000L) // t = 50_000ms (within 20s inactivity!)
                         emit(AiStreamChunk(text = "Doi "))

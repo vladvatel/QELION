@@ -263,9 +263,21 @@ class FirestoreConversationRepository(
         private const val MESSAGE_PAGE_SIZE = 400
         private const val CONVERSATION_PAGE_SIZE = 100
         private const val FACT_PAGE_SIZE = 400
+        private val DEFAULT_DELETION_TIMEOUTS = CloudDeletionTimeouts(
+            conversationPageReadTimeoutMs = SERVER_OP_TIMEOUT_MS,
+            messagePageReadTimeoutMs = SERVER_OP_TIMEOUT_MS,
+            messageBatchCommitTimeoutMs = SERVER_BATCH_TIMEOUT_MS,
+            conversationDeleteTimeoutMs = SERVER_OP_TIMEOUT_MS,
+            memoryFactPageReadTimeoutMs = SERVER_OP_TIMEOUT_MS,
+            memoryFactBatchCommitTimeoutMs = SERVER_BATCH_TIMEOUT_MS,
+            profileDeleteTimeoutMs = SERVER_OP_TIMEOUT_MS
+        )
     }
 
-    private val syncTracker = CloudSyncStateTracker(initialStatus = CloudSyncStatus.SYNCING)
+    private val syncTracker = CloudSyncStateTracker(
+        initialStatus = CloudSyncStatus.SYNCING,
+        initialSessionId = userId
+    )
     override val syncStatus: StateFlow<CloudSyncStatus> = syncTracker.status
 
     private val _asyncWriteErrors = MutableSharedFlow<FirestoreAsyncWriteError>(extraBufferCapacity = 16)
@@ -304,6 +316,8 @@ class FirestoreConversationRepository(
         task.addOnSuccessListener {
             if (isActiveSession(uid)) {
                 syncTracker.onWriteSuccess(token)
+            } else {
+                syncTracker.discardForeignToken(token)
             }
         }
         task.addOnFailureListener { error ->
@@ -311,11 +325,15 @@ class FirestoreConversationRepository(
                 handleFirestoreError(error, operationType, path)
                 syncTracker.onWriteFailure(token)
                 _asyncWriteErrors.tryEmit(FirestoreAsyncWriteError(operationType, error))
+            } else {
+                syncTracker.discardForeignToken(token)
             }
         }
         task.addOnCanceledListener {
             if (isActiveSession(uid)) {
-                syncTracker.onWriteFailure(token)
+                syncTracker.onWriteCancelled(token)
+            } else {
+                syncTracker.discardForeignToken(token)
             }
         }
     }
@@ -526,29 +544,18 @@ class FirestoreConversationRepository(
      */
     override suspend fun deleteConversation(conversationId: String): Result<Unit> {
         val path = "users/{uid}/conversations/{conversationId}"
-        val token = syncTracker.beginWrite()
-        return try {
+        val expectedUid = userId
+        return executeTrackedServerOperation(
+            tracker = syncTracker,
+            isSessionActive = { isActiveSession(expectedUid) },
+            onFailure = { error -> handleFirestoreError(error, OperationType.DELETE, path) }
+        ) {
             val uid = requireActiveUid()
             deleteMessagesSubcollectionFromServer(uid, conversationId)
-            withTimeout(SERVER_OP_TIMEOUT_MS) {
+            requireActiveUid()
+            withTimeout(DEFAULT_DELETION_TIMEOUTS.conversationDeleteTimeoutMs) {
                 conversationsCol(uid).document(conversationId).delete().await()
             }
-            if (isActiveSession(uid)) {
-                syncTracker.onWriteSuccess(token)
-            }
-            Result.success(Unit)
-        } catch (e: TimeoutCancellationException) {
-            currentCoroutineContext().ensureActive()
-            handleFirestoreError(e, OperationType.DELETE, path)
-            if (isActiveSession()) syncTracker.onWriteFailure(token)
-            Result.failure(e)
-        } catch (e: CancellationException) {
-            if (isActiveSession()) syncTracker.onWriteSuccess(token)
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.DELETE, path)
-            if (isActiveSession()) syncTracker.onWriteFailure(token)
-            Result.failure(e)
         }
     }
 
@@ -556,8 +563,9 @@ class FirestoreConversationRepository(
         val col = messagesCol(uid, conversationId)
         PaginatedCloudDeleter.deleteAllInPages(
             pageSize = MESSAGE_PAGE_SIZE,
-            readTimeoutMs = SERVER_OP_TIMEOUT_MS,
-            commitTimeoutMs = SERVER_BATCH_TIMEOUT_MS,
+            readTimeoutMs = DEFAULT_DELETION_TIMEOUTS.messagePageReadTimeoutMs,
+            commitTimeoutMs = DEFAULT_DELETION_TIMEOUTS.messageBatchCommitTimeoutMs,
+            ensureActiveSession = { requireActiveUid() },
             idOf = { it.id },
             fetchNextPage = { limit ->
                 col.orderBy(FieldPath.documentId())
@@ -769,8 +777,12 @@ class FirestoreConversationRepository(
         localDatabase: QelionDatabase
     ): Result<Unit> {
         val path = "users/{uid}"
-        val token = syncTracker.beginWrite()
-        return try {
+        val expectedUid = userId
+        return executeTrackedServerOperation(
+            tracker = syncTracker,
+            isSessionActive = { isActiveSession(expectedUid) },
+            onFailure = { error -> handleFirestoreError(error, OperationType.WRITE, path) }
+        ) {
             val uid = requireActiveUid()
             val docRef = userDocRef(uid)
             val profileSnap = withTimeout(SERVER_OP_TIMEOUT_MS) {
@@ -796,7 +808,7 @@ class FirestoreConversationRepository(
                     CloudUserProfileDto::class.java,
                     DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
                 )
-                if (remoteProfile != null) {
+                if (remoteProfile != null && isActiveSession(uid)) {
                     val remoteDest = enumValues<StartupDestination>()
                         .firstOrNull { it.name == remoteProfile.startupDestination }
                     if (remoteDest != null) {
@@ -821,23 +833,6 @@ class FirestoreConversationRepository(
             // Paginated N+1-free migration with per-page / per-batch timeouts;
             // local Room tables are cleared ONLY after every single batch confirms on the server.
             migrateLocalRoomRecords(uid, localDatabase)
-
-            if (isActiveSession(uid)) {
-                syncTracker.onWriteSuccess(token)
-            }
-            Result.success(Unit)
-        } catch (e: TimeoutCancellationException) {
-            currentCoroutineContext().ensureActive()
-            handleFirestoreError(e, OperationType.WRITE, path)
-            if (isActiveSession()) syncTracker.onWriteFailure(token)
-            Result.failure(e)
-        } catch (e: CancellationException) {
-            if (isActiveSession()) syncTracker.onWriteSuccess(token)
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.WRITE, path)
-            if (isActiveSession()) syncTracker.onWriteFailure(token)
-            Result.failure(e)
         }
     }
 
@@ -965,6 +960,8 @@ class FirestoreConversationRepository(
                 batch.commit().await()
             },
             clearLocalStorage = {
+                currentCoroutineContext().ensureActive()
+                requireActiveUid()
                 withContext(Dispatchers.IO) {
                     localDatabase.clearAllTables()
                 }
@@ -1033,17 +1030,23 @@ class FirestoreConversationRepository(
      */
     override suspend fun deleteAllCloudData(): Result<Unit> {
         val path = "users/{uid}"
-        val token = syncTracker.beginWrite()
-        return try {
+        val expectedUid = userId
+        return executeTrackedServerOperation(
+            tracker = syncTracker,
+            isSessionActive = { isActiveSession(expectedUid) },
+            onFailure = { error -> handleFirestoreError(error, OperationType.DELETE, path) }
+        ) {
             val uid = requireActiveUid()
-
-            // 1. Delete conversations in pages (draining each conversation's messages subcollection first).
-            PaginatedCloudDeleter.deleteAllInPages(
-                pageSize = CONVERSATION_PAGE_SIZE,
-                readTimeoutMs = SERVER_OP_TIMEOUT_MS,
-                commitTimeoutMs = SERVER_BATCH_TIMEOUT_MS,
-                idOf = { it.id },
-                fetchNextPage = { limit ->
+            PaginatedCloudDeleter.deleteAllCloudUserData<DocumentSnapshot, DocumentSnapshot, DocumentSnapshot>(
+                conversationPageSize = CONVERSATION_PAGE_SIZE,
+                messagePageSize = MESSAGE_PAGE_SIZE,
+                memoryFactPageSize = FACT_PAGE_SIZE,
+                timeouts = DEFAULT_DELETION_TIMEOUTS,
+                ensureActiveSession = { requireActiveUid() },
+                conversationIdOf = { it.id },
+                messageIdOf = { it.id },
+                memoryFactIdOf = { it.id },
+                fetchConversationPage = { limit ->
                     conversationsCol(uid)
                         .orderBy(FieldPath.documentId())
                         .limit(limit.toLong())
@@ -1051,24 +1054,23 @@ class FirestoreConversationRepository(
                         .await()
                         .documents
                 },
-                deleteBatch = { convPage ->
-                    for (convDoc in convPage) {
-                        currentCoroutineContext().ensureActive()
-                        deleteMessagesSubcollectionFromServer(uid, convDoc.id)
-                    }
+                fetchMessagePage = { convDoc, limit ->
+                    messagesCol(uid, convDoc.id)
+                        .orderBy(FieldPath.documentId())
+                        .limit(limit.toLong())
+                        .get(Source.SERVER)
+                        .await()
+                        .documents
+                },
+                deleteMessageBatch = { _, msgPage ->
                     val batch = db.batch()
-                    convPage.forEach { convDoc -> batch.delete(convDoc.reference) }
+                    msgPage.forEach { doc -> batch.delete(doc.reference) }
                     batch.commit().await()
-                }
-            )
-
-            // 2. Delete memory facts in pages.
-            PaginatedCloudDeleter.deleteAllInPages(
-                pageSize = FACT_PAGE_SIZE,
-                readTimeoutMs = SERVER_OP_TIMEOUT_MS,
-                commitTimeoutMs = SERVER_BATCH_TIMEOUT_MS,
-                idOf = { it.id },
-                fetchNextPage = { limit ->
+                },
+                deleteConversationDoc = { convDoc ->
+                    convDoc.reference.delete().await()
+                },
+                fetchMemoryFactPage = { limit ->
                     memoryFactsCol(uid)
                         .orderBy(FieldPath.documentId())
                         .limit(limit.toLong())
@@ -1076,35 +1078,18 @@ class FirestoreConversationRepository(
                         .await()
                         .documents
                 },
-                deleteBatch = { factPage ->
+                deleteMemoryFactBatch = { factPage ->
                     val batch = db.batch()
                     factPage.forEach { factDoc -> batch.delete(factDoc.reference) }
                     batch.commit().await()
+                },
+                deleteProfileDoc = {
+                    userDocRef(uid).delete().await()
                 }
             )
-
-            // 3. Delete user profile document last.
-            withTimeout(SERVER_OP_TIMEOUT_MS) {
-                userDocRef(uid).delete().await()
-            }
-
             if (isActiveSession(uid)) {
                 _serverConfirmedConversationIds.value = emptySet()
-                syncTracker.onWriteSuccess(token)
             }
-            Result.success(Unit)
-        } catch (e: TimeoutCancellationException) {
-            currentCoroutineContext().ensureActive()
-            handleFirestoreError(e, OperationType.DELETE, path)
-            if (isActiveSession()) syncTracker.onWriteFailure(token)
-            Result.failure(e)
-        } catch (e: CancellationException) {
-            if (isActiveSession()) syncTracker.onWriteSuccess(token)
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.DELETE, path)
-            if (isActiveSession()) syncTracker.onWriteFailure(token)
-            Result.failure(e)
         }
     }
 

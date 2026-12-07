@@ -91,7 +91,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * - Bulk paginated migration without N+1 per-message reads
  * - Paginated confirmed cloud deletion (> 400 messages, full cloud wipe)
  * - Deterministic message ordering & `CloudSyncStateTracker` rules (multi-write, cache vs server)
- * - Full AI cascade reachability inside the 50s global first-chunk timeout
+ * - Full AI cascade reachability inside the 60s global first-chunk timeout
  * - Plain-text BOM / strict UTF-8 / Windows-1250 / ISO-8859-2 bounded decoding
  * - Thread-safe PDFBox one-time initializer
  * - 15-item memory fact cap & persistent notification prompt decline
@@ -820,16 +820,21 @@ class QelionAuditRemediationTest {
     }
 
     // -------------------------------------------------------------------------
-    // 6. AI Cascade Reachability Within 50s Global First-Chunk Timeout
+    // 6. AI Cascade Reachability Within 60s Global First-Chunk Timeout
     // -------------------------------------------------------------------------
 
     @Test
     fun `all 3 verified models in MODEL_CASCADE are genuinely reachable before TOTAL_FIRST_CHUNK_TIMEOUT_MS`() = runTest {
         val specs = FirebaseGeminiAiProvider.MODEL_CASCADE
         val sumOfPrimaryTimeouts = specs.sumOf { it.firstChunkTimeoutMs }
+        val sumOfFullPlanTimeouts = FirebaseGeminiAiProvider.computeMaxExecutionPlanTimeoutMs(explicitWebSearch = false)
         assertTrue(
             "Sum of primary timeouts ($sumOfPrimaryTimeouts) must fit inside TOTAL_FIRST_CHUNK_TIMEOUT_MS (${FirebaseGeminiAiProvider.TOTAL_FIRST_CHUNK_TIMEOUT_MS})",
             sumOfPrimaryTimeouts <= FirebaseGeminiAiProvider.TOTAL_FIRST_CHUNK_TIMEOUT_MS
+        )
+        assertTrue(
+            "Worst-case full plan ($sumOfFullPlanTimeouts) including quota retries must fit inside TOTAL_FIRST_CHUNK_TIMEOUT_MS (${FirebaseGeminiAiProvider.TOTAL_FIRST_CHUNK_TIMEOUT_MS})",
+            sumOfFullPlanTimeouts <= FirebaseGeminiAiProvider.TOTAL_FIRST_CHUNK_TIMEOUT_MS
         )
 
         val attempted = mutableListOf<String>()
@@ -838,11 +843,11 @@ class QelionAuditRemediationTest {
                 CascadeChunkCandidate(spec.apiModelId, spec.firstChunkTimeoutMs) {
                     flow {
                         if (idx < specs.lastIndex) {
-                            // Stall past full individual timeout for models 1 (16s) and 2 (13s)
+                            // Stall past full individual timeout for models 1 (14s) and 2 (12s)
                             delay(60_000L)
                         } else {
-                            // Model 3 starts at t = 29_000ms and responds at t = 39_000ms (inside its 11s & global 50s cap)
-                            delay(10_000L)
+                            // Model 3 starts at t = 26_000ms and responds at t = 35_000ms (inside its 10s & global 60s cap)
+                            delay(9_000L)
                             emit(AiStreamChunk(text = "Răspuns de la al treilea model"))
                         }
                     }
@@ -861,7 +866,7 @@ class QelionAuditRemediationTest {
         )
         assertEquals("gemini-3.5-flash-lite", result.modelUsed)
         assertEquals("Răspuns de la al treilea model", result.fullText)
-        assertEquals(39_000L, currentTime)
+        assertEquals(35_000L, currentTime)
     }
 
     // -------------------------------------------------------------------------

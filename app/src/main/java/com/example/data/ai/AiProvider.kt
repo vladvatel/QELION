@@ -323,14 +323,22 @@ object StreamCascadeExecutor {
         require(candidates.isNotEmpty()) { "At least one cascade candidate is required." }
 
         val activeAttemptJob = AtomicReference<Job?>(null)
+        val deadlineLock = Any()
         val totalTimedOut = AtomicBoolean(false)
         val firstTextReceived = AtomicBoolean(false)
 
         val deadlineJob: Job? = if (totalFirstChunkTimeoutMs in 1 until Long.MAX_VALUE) {
             launch {
                 delay(totalFirstChunkTimeoutMs)
-                if (!firstTextReceived.get()) {
-                    totalTimedOut.set(true)
+                val shouldCancel = synchronized(deadlineLock) {
+                    if (!firstTextReceived.get()) {
+                        totalTimedOut.set(true)
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (shouldCancel) {
                     activeAttemptJob.get()?.cancel(
                         CancellationException("Total first-chunk timeout of ${totalFirstChunkTimeoutMs}ms exceeded")
                     )
@@ -389,8 +397,20 @@ object StreamCascadeExecutor {
                             val deltaText = chunk.text
                             if (!deltaText.isNullOrEmpty()) {
                                 if (!emittedAnyText) {
+                                    val claimedBeforeDeadline = synchronized(deadlineLock) {
+                                        if (totalTimedOut.get()) {
+                                            false
+                                        } else {
+                                            firstTextReceived.set(true)
+                                            true
+                                        }
+                                    }
+                                    if (!claimedBeforeDeadline) {
+                                        throw CancellationException(
+                                            "Total first-chunk timeout of ${totalFirstChunkTimeoutMs}ms exceeded"
+                                        )
+                                    }
                                     emittedAnyText = true
-                                    firstTextReceived.set(true)
                                     deadlineJob?.cancel()
                                 }
                                 accumulated.append(deltaText)
@@ -532,14 +552,18 @@ class FirebaseGeminiAiProvider(
         private const val TAG = "QelionGeminiProvider"
 
         /**
-         * Coherent global first-chunk budget across the verified 3-model cascade:
-         * - Primary attempts (search-enabled): 16s + 13s + 11s = 40s total.
-         * - Hard global cap: 50s (`<= 60s`), guaranteeing every model in [MODEL_CASCADE]
-         *   is reachable even if all preceding models exhaust their full individual timeout,
-         *   with a 10s buffer for coroutine overhead and fast quota retries without Search.
+         * Coherent global first-chunk budget across ALL eligible attempts of the 3-model cascade:
+         * - Primary attempts (with Google Search): 14s + 12s + 10s = 36s total
+         *   (used alone for explicit web search requests or non-quota failures).
+         * - Conditional quota-fallback retries (without Google Search): 7s + 7s + 7s = 21s total
+         *   (each retry runs ONLY if that same model's Search-enabled attempt failed due to quota).
+         * - Worst-case full cascade sum (all 6 attempts): 36s + 21s = 57s.
+         * - Hard global cap: 60s (57s attempts + 3s scheduling/cancellation headroom), ensuring
+         *   every model AND every conditional quota retry fits strictly inside the global ceiling
+         *   without exceeding 60 seconds.
          */
-        const val TOTAL_FIRST_CHUNK_TIMEOUT_MS = 50_000L
-        const val QUOTA_NO_SEARCH_RETRY_TIMEOUT_MS = 8_000L
+        const val TOTAL_FIRST_CHUNK_TIMEOUT_MS = 60_000L
+        const val QUOTA_NO_SEARCH_RETRY_TIMEOUT_MS = 7_000L
         const val CHUNK_INACTIVITY_TIMEOUT_MS = 20_000L
         const val SUMMARY_TIMEOUT_MS = 20_000L
 
@@ -563,24 +587,42 @@ class FirebaseGeminiAiProvider(
                 apiModelId = "gemini-4-hydrogen",
                 officialName = "Gemini 4 Hydrogen",
                 thinkingLevel = ThinkingLevel.LOW,
-                firstChunkTimeoutMs = 16_000L,
+                firstChunkTimeoutMs = 14_000L,
                 supportsWebSearch = true
             ),
             CascadeModelSpec(
                 apiModelId = "gemini-3.8-flash",
                 officialName = "Gemini 3.8 Flash",
                 thinkingLevel = ThinkingLevel.LOW,
-                firstChunkTimeoutMs = 13_000L,
+                firstChunkTimeoutMs = 12_000L,
                 supportsWebSearch = true
             ),
             CascadeModelSpec(
                 apiModelId = "gemini-3.5-flash-lite",
                 officialName = "Gemini 3.5 Flash-Lite",
                 thinkingLevel = ThinkingLevel.MINIMAL,
-                firstChunkTimeoutMs = 11_000L,
+                firstChunkTimeoutMs = 10_000L,
                 supportsWebSearch = true
             )
         )
+
+        /**
+         * Returns the exact worst-case first-chunk timeout sum across every attempt produced by
+         * [buildExecutionPlan] (36s for explicit web search; 57s for normal requests including all
+         * 3 conditional quota retries without Google Search).
+         */
+        fun computeMaxExecutionPlanTimeoutMs(
+            explicitWebSearch: Boolean,
+            cascade: List<CascadeModelSpec> = MODEL_CASCADE
+        ): Long = buildExecutionPlan(explicitWebSearch = explicitWebSearch, cascade = cascade)
+            .sumOf { it.firstChunkTimeoutMs }
+
+        init {
+            val worstCaseMs = computeMaxExecutionPlanTimeoutMs(explicitWebSearch = false)
+            check(worstCaseMs <= TOTAL_FIRST_CHUNK_TIMEOUT_MS) {
+                "Worst-case AI cascade budget (${worstCaseMs}ms) exceeds TOTAL_FIRST_CHUNK_TIMEOUT_MS (${TOTAL_FIRST_CHUNK_TIMEOUT_MS}ms)"
+            }
+        }
 
         val SUMMARY_MODEL_IDS: List<String> = listOf(
             "gemini-3.5-flash-lite",
