@@ -29,6 +29,7 @@ import com.example.data.memory.PromptSecurityFormatter
 import com.example.data.repository.CloudSyncCapable
 import com.example.data.repository.ConversationRepository
 import com.example.data.repository.FirestoreConversationRepository
+import com.example.data.repository.ReconciliationTriggerCoordinator
 import com.example.data.repository.FirestoreReadFallback
 import com.example.data.repository.FirestoreStreamRetryPolicy
 import com.example.data.repository.FirestoreStreamRetryPolicy.retryOnTransientFirestoreErrors
@@ -158,8 +159,26 @@ class ChatViewModel(
     private val activeConversationIdFlow = MutableStateFlow<String?>(null)
     private var generationJob: Job? = null
     private var summarizationJob: Job? = null
-    private var reconciliationJob: Job? = null
     private var initializedDefaultConversation = false
+    private val reconciliationCoordinator: ReconciliationTriggerCoordinator? = syncCapable?.let { cloud ->
+        ReconciliationTriggerCoordinator(
+            isSessionActive = { !isSigningOut },
+            hasPending = { cloud.hasPendingReconciliations.value },
+            currentVersion = { cloud.pendingReconciliationVersion.value },
+            runPass = {
+                val result = cloud.reconcilePendingOperations(
+                    localDatabase = localDatabase,
+                    appPreferences = appPreferences
+                )
+                if (result.isFailure && !isSigningOut) {
+                    val err = result.exceptionOrNull()
+                    if (err != null) {
+                        errorLogger("Cloud reconciliation failed (${LogRedactor.summarizeThrowable(err)})")
+                    }
+                }
+            }
+        )
+    }
 
     init {
         if (syncCapable != null) {
@@ -192,7 +211,21 @@ class ChatViewModel(
                         resetDeletedActiveConversation(activeId)
                     }
                     if (syncCapable.hasPendingReconciliations.value) {
-                        reconcilePendingCloudOperations()
+                        reconcilePendingCloudOperations(forceRerunIfRunning = true)
+                    }
+                }
+            }
+            viewModelScope.launch {
+                syncCapable.hasPendingReconciliations.collect { hasPending ->
+                    if (hasPending && !isSigningOut) {
+                        reconcilePendingCloudOperations(forceRerunIfRunning = false)
+                    }
+                }
+            }
+            viewModelScope.launch {
+                syncCapable.pendingReconciliationVersion.collect { version ->
+                    if (version > 0L && !isSigningOut && syncCapable.hasPendingReconciliations.value) {
+                        reconcilePendingCloudOperations(forceRerunIfRunning = false)
                     }
                 }
             }
@@ -354,28 +387,22 @@ class ChatViewModel(
         _uiState.update { state ->
             if (state.syncError == genericMsg) state.copy(syncError = null) else state
         }
-        reconcilePendingCloudOperations()
+        reconcilePendingCloudOperations(forceRerunIfRunning = true)
     }
 
     /**
-     * Triggers a cancellable, non-blocking `Source.SERVER` verification pass for any
-     * previously cancelled/interrupted cloud operations of the active session.
-     * Never executes inside `NonCancellable` and is immediately cancelled during sign-out.
+     * Triggers a single-flight, cancellable, non-blocking `Source.SERVER` verification/resume
+     * pass for any pending cloud operations of the active session.
+     *
+     * Never executes inside `NonCancellable`, never runs concurrent rounds, queues a follow-up
+     * pass if a new requirement arrives mid-round, and stops cleanly on sign-out.
      */
-    fun reconcilePendingCloudOperations() {
-        val cloud = syncCapable ?: return
-        if (isSigningOut || !cloud.hasPendingReconciliations.value) return
-        if (reconciliationJob?.isActive == true) return
-        reconciliationJob = viewModelScope.launch {
-            if (isSigningOut) return@launch
-            val result = cloud.reconcilePendingOperations(localDatabase)
-            if (result.isFailure && !isSigningOut) {
-                val err = result.exceptionOrNull()
-                if (err != null) {
-                    errorLogger("Cloud reconciliation failed (${LogRedactor.summarizeThrowable(err)})")
-                }
-            }
-        }
+    fun reconcilePendingCloudOperations(forceRerunIfRunning: Boolean = false) {
+        if (isSigningOut) return
+        reconciliationCoordinator?.requestReconciliation(
+            scope = viewModelScope,
+            forceRerunIfRunning = forceRerunIfRunning
+        )
     }
 
     private fun mapAsyncWriteErrorResId(operationType: OperationType): Int = when (operationType) {
@@ -440,8 +467,7 @@ class ChatViewModel(
         cancelActiveGeneration()
         summarizationJob?.cancel()
         summarizationJob = null
-        reconciliationJob?.cancel()
-        reconciliationJob = null
+        reconciliationCoordinator?.cancel()
         pendingPartialSavesByConversation.values.forEach { it.cancel() }
         pendingPartialSavesByConversation.clear()
         pendingLocalConversationIds.clear()

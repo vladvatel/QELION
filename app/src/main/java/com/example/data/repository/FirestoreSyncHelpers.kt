@@ -33,7 +33,8 @@ enum class WriteOutcome {
     PENDING,
     SUCCEEDED,
     FAILED,
-    CANCELLED
+    CANCELLED,
+    TIMED_OUT
 }
 
 /**
@@ -110,6 +111,9 @@ class CloudSyncStateTracker(
     private val _hasPendingReconciliations = MutableStateFlow(false)
     val hasPendingReconciliations: StateFlow<Boolean> = _hasPendingReconciliations.asStateFlow()
 
+    private val _pendingReconciliationVersion = MutableStateFlow(0L)
+    val pendingReconciliationVersion: StateFlow<Long> = _pendingReconciliationVersion.asStateFlow()
+
     val pendingWriteCount: Int
         get() = synchronized(lock) { pendingWrites }
 
@@ -141,6 +145,7 @@ class CloudSyncStateTracker(
             hasStreamError = false
             pendingReconciliations.clear()
             _hasPendingReconciliations.value = false
+            _pendingReconciliationVersion.value = 0L
             _status.value = initialStatus
         }
     }
@@ -200,10 +205,44 @@ class CloudSyncStateTracker(
             id = nextRequirementId,
             tokenId = token.id,
             sessionId = token.sessionId,
-            scope = token.scope
+            scope = token.scope,
+            origin = ReconciliationOrigin.CANCELLED
         )
         pendingReconciliations[requirement.id] = requirement
         _hasPendingReconciliations.value = pendingReconciliations.isNotEmpty()
+        _pendingReconciliationVersion.value += 1L
+        recomputeLocked()
+        true
+    }
+
+    /**
+     * Finalizes a timed-out mutating write whose server outcome is **uncertain** (the server may
+     * have applied the change partially or completely even though confirmation did not arrive in
+     * time).
+     *
+     * Claims [WriteOutcome.TIMED_OUT] once (preventing double finalization by delayed callbacks),
+     * decrements `pendingWrites`, registers a distinct [ReconciliationRequirement] with
+     * [ReconciliationOrigin.TIMED_OUT], increments [pendingReconciliationVersion], and blocks
+     * [CloudSyncStatus.SYNCED] until authoritative `Source.SERVER` verification clears it.
+     */
+    fun onWriteTimedOut(token: WriteToken): Boolean = synchronized(lock) {
+        if (token.sessionId != activeSessionId) {
+            token.claimCompletion(WriteOutcome.CANCELLED)
+            return false
+        }
+        if (!token.claimCompletion(WriteOutcome.TIMED_OUT)) return false
+        pendingWrites = (pendingWrites - 1).coerceAtLeast(0)
+        nextRequirementId += 1L
+        val requirement = ReconciliationRequirement(
+            id = nextRequirementId,
+            tokenId = token.id,
+            sessionId = token.sessionId,
+            scope = token.scope,
+            origin = ReconciliationOrigin.TIMED_OUT
+        )
+        pendingReconciliations[requirement.id] = requirement
+        _hasPendingReconciliations.value = pendingReconciliations.isNotEmpty()
+        _pendingReconciliationVersion.value += 1L
         recomputeLocked()
         true
     }
@@ -225,10 +264,12 @@ class CloudSyncStateTracker(
             id = nextRequirementId,
             tokenId = -nextRequirementId,
             sessionId = sessionId,
-            scope = scope
+            scope = scope,
+            origin = ReconciliationOrigin.RESTORED
         )
         pendingReconciliations[requirement.id] = requirement
         _hasPendingReconciliations.value = pendingReconciliations.isNotEmpty()
+        _pendingReconciliationVersion.value += 1L
         recomputeLocked()
         requirement
     }
@@ -354,6 +395,7 @@ suspend fun <T> executeTrackedServerOperation(
     tracker: CloudSyncStateTracker,
     isSessionActive: () -> Boolean,
     scope: CloudReconciliationScope = CloudReconciliationScope.Unscoped(),
+    mayMutateServerData: Boolean = true,
     reconcileSupersededOnSuccess: Boolean = true,
     onOperationStarted: (CloudSyncStateTracker.WriteToken) -> Unit = {},
     onOperationSettled: (CloudSyncStateTracker.WriteToken, WriteOutcome) -> Unit = { _, _ -> },
@@ -382,13 +424,22 @@ suspend fun <T> executeTrackedServerOperation(
         Result.success(value)
     } catch (e: TimeoutCancellationException) {
         if (!currentCoroutineContext().isActive) {
+            // Caller coroutine itself was cancelled: treat as cancellation (NOT timeout) and rethrow.
             if (isSessionActive()) tracker.onWriteCancelled(token) else tracker.discardForeignToken(token)
             onOperationSettled(token, WriteOutcome.CANCELLED)
             throw e
         }
+        // Internal operation timeout while caller coroutine remains active:
+        // server may have already applied partial or complete mutations -> uncertain outcome!
         onFailure(e)
-        if (isSessionActive()) tracker.onWriteFailure(token) else tracker.discardForeignToken(token)
-        onOperationSettled(token, WriteOutcome.FAILED)
+        val outcome = if (mayMutateServerData) {
+            if (isSessionActive()) tracker.onWriteTimedOut(token) else tracker.discardForeignToken(token)
+            WriteOutcome.TIMED_OUT
+        } else {
+            if (isSessionActive()) tracker.onWriteFailure(token) else tracker.discardForeignToken(token)
+            WriteOutcome.FAILED
+        }
+        onOperationSettled(token, outcome)
         Result.failure(e)
     } catch (e: CancellationException) {
         if (isSessionActive()) {
