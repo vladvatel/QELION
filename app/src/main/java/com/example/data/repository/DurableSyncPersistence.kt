@@ -7,83 +7,225 @@ import java.nio.charset.StandardCharsets
 import java.util.UUID
 
 /**
- * Pure-JVM, API 24+ compatible atomic file persistence helper using temp-file + `flush()` +
- * `FileDescriptor.sync()` + same-directory atomic rename (`rename(2)` on POSIX/Android).
+ * Classifies controlled durable-persistence read failures so callers never mistake an unreadable
+ * or corrupted file for a legitimately absent (empty) journal or ID map.
+ */
+enum class SyncPersistenceErrorKind {
+    IO_ERROR,
+    CORRUPT_DATA
+}
+
+/**
+ * Controlled exception raised when durable reconciliation/migration files cannot be safely read
+ * or recovered from a verified backup. Extends [IOException] for interoperability with I/O callers.
+ */
+open class SyncPersistenceException(
+    val kind: SyncPersistenceErrorKind,
+    message: String,
+    cause: Throwable? = null
+) : IOException(message, cause)
+
+/** Raised when all available durable copies are corrupt, truncated, or contain invalid records. */
+class SyncPersistenceCorruptException(
+    message: String,
+    cause: Throwable? = null
+) : SyncPersistenceException(SyncPersistenceErrorKind.CORRUPT_DATA, message, cause)
+
+/** Raised when durable files exist (or the path is invalid) but cannot be read due to I/O errors. */
+class SyncPersistenceReadException(
+    message: String,
+    cause: Throwable? = null
+) : SyncPersistenceException(SyncPersistenceErrorKind.IO_ERROR, message, cause)
+
+/**
+ * Explicit outcome distinguishing a legitimately absent durable file from a verified valid file
+ * or a safe recovery from a verified backup copy.
  *
- * Guarantees that a crash or process kill (`SIGKILL`) at any point leaves either the complete
- * previous file or the complete new file on disk — never a truncated half-written file.
+ * Unreadable or completely corrupted stores never return [Absent]; they throw
+ * [SyncPersistenceReadException] or [SyncPersistenceCorruptException] while leaving existing files
+ * untouched on disk.
+ */
+sealed interface DurableReadResult<out T> {
+    /** No primary, backup, or temporary file exists for this key (legitimately empty). */
+    data object Absent : DurableReadResult<Nothing>
+
+    /** Primary file exists and passed strict header + record validation. */
+    data class Valid<T>(val value: T) : DurableReadResult<T>
+
+    /**
+     * Primary file was missing, corrupt, or unreadable, but the backup copy passed strict
+     * validation and was recovered safely (and best-effort promoted back to primary).
+     */
+    data class RecoveredFromBackup<T>(val value: T) : DurableReadResult<T>
+}
+
+/**
+ * Pure-JVM, API 24+ compatible atomic file persistence and recovery helper using temp-file +
+ * `flush()` + `FileChannel.force(true)` (data + metadata `fsync`) + same-directory atomic rename
+ * (`rename(2)` on POSIX/Android) + last-known-good `.bak` preservation across updates.
+ *
+ * Durability note: `FileChannel.force(true)` and best-effort parent-directory `fsync` request the
+ * OS to flush file data, metadata, and directory entries to storage; actual power-loss durability
+ * remains subject to OS kernel, filesystem mount options, and device flash controller guarantees.
  */
 internal object AtomicFileIo {
-    private const val TMP_SUFFIX = ".tmp"
-    private const val BAK_SUFFIX = ".bak"
+    internal const val TMP_SUFFIX = ".tmp"
+    internal const val BAK_SUFFIX = ".bak"
+    private const val BAK_TMP_SUFFIX = ".bak.tmp"
+    private const val RECOVER_TMP_SUFFIX = ".recover.tmp"
 
-    fun writeUtf8Atomic(
+    internal sealed interface ParseAttempt<out T> {
+        data class Parsed<T>(val value: T) : ParseAttempt<T>
+        data class Corrupt(val reason: String) : ParseAttempt<Nothing>
+        data class IoFailure(val error: Throwable) : ParseAttempt<Nothing>
+    }
+
+    fun tmpFileFor(targetFile: File): File =
+        File(targetFile.parentFile, "${targetFile.name}$TMP_SUFFIX")
+
+    fun bakFileFor(targetFile: File): File =
+        File(targetFile.parentFile, "${targetFile.name}$BAK_SUFFIX")
+
+    fun <T> writeUtf8Atomic(
         targetFile: File,
         lines: List<String>,
+        parseExisting: (List<String>) -> ParseAttempt<T>,
         syncDirectory: (File) -> Unit = {}
     ) {
         val parent = targetFile.parentFile
             ?: throw IOException("Target file has no parent directory: ${targetFile.path}")
+        if (parent.exists() && !parent.isDirectory) {
+            throw IOException("Durable sync path is not a directory: ${parent.path}")
+        }
         if (!parent.exists() && !parent.mkdirs() && !parent.isDirectory) {
             throw IOException("Could not create durable sync directory: ${parent.path}")
         }
 
-        val tmpFile = File(parent, "${targetFile.name}$TMP_SUFFIX")
-        val payload = buildString {
-            for (line in lines) {
-                append(line)
-                append('\n')
+        // Preserve the previous verified-valid primary file as a durable .bak BEFORE replacing it.
+        // Never overwrite an existing valid backup with a corrupted primary file.
+        if (targetFile.exists() && targetFile.isFile) {
+            val existingAttempt = readAndParse(targetFile, parseExisting)
+            if (existingAttempt is ParseAttempt.Parsed) {
+                val existingBytes = runCatching { targetFile.readBytes() }.getOrNull()
+                if (existingBytes != null) {
+                    val bakFile = bakFileFor(targetFile)
+                    val bakTmp = File(parent, "${targetFile.name}$BAK_TMP_SUFFIX")
+                    writeBytesSynced(bakTmp, existingBytes)
+                    replaceAtomically(bakTmp, bakFile, preserveExistingAsBackup = false)
+                }
             }
-        }.toByteArray(StandardCharsets.UTF_8)
-
-        try {
-            FileOutputStream(tmpFile, false).use { fos ->
-                fos.write(payload)
-                fos.flush()
-                fos.fd.sync()
-            }
-        } catch (t: Throwable) {
-            runCatching { tmpFile.delete() }
-            if (t is IOException) throw t
-            throw IOException("Failed to durably write temp file: ${tmpFile.name}", t)
         }
 
-        if (!tmpFile.renameTo(targetFile)) {
-            // On Linux/Android ext4/f2fs, rename(2) atomically replaces targetFile in one step.
-            // This backup-swap fallback handles non-POSIX filesystems (e.g., Windows hosts).
-            val bakFile = File(parent, "${targetFile.name}$BAK_SUFFIX")
-            if (bakFile.exists()) bakFile.delete()
-            val movedExisting = targetFile.exists() && targetFile.renameTo(bakFile)
-            if (!tmpFile.renameTo(targetFile)) {
-                if (movedExisting) bakFile.renameTo(targetFile)
-                runCatching { tmpFile.delete() }
-                throw IOException("Failed to atomically replace durable file: ${targetFile.name}")
-            }
-            if (movedExisting) runCatching { bakFile.delete() }
-        }
-
+        val tmpFile = tmpFileFor(targetFile)
+        val payload = encodeLines(lines)
+        writeBytesSynced(tmpFile, payload)
+        replaceAtomically(tmpFile, targetFile, preserveExistingAsBackup = true)
         syncDirectory(parent)
     }
 
-    fun readUtf8Lines(targetFile: File): List<String> {
+    /**
+     * Reads and strictly validates [targetFile], recovering safely from `.bak` when primary is
+     * missing, corrupt, or unreadable.
+     *
+     * Guarantees:
+     * - Returns [DurableReadResult.Absent] **only** when primary, `.bak`, and `.tmp` are all absent.
+     * - Never deletes `.bak` or `.tmp` **before** confirming a verified valid copy exists.
+     * - When no valid copy exists, preserves **all** existing files byte-for-byte intact and throws
+     *   [SyncPersistenceReadException] (on I/O failure) or [SyncPersistenceCorruptException]
+     *   (on corrupt/truncated/incomplete files).
+     * - Does not blindly promote an uncommitted `.tmp` file (because the existing V1 line format
+     *   has no commit trailer/checksum, so a `.tmp` could be truncated after a partial subset of
+     *   valid lines).
+     */
+    fun <T> readValidatedWithRecovery(
+        targetFile: File,
+        label: String,
+        parse: (List<String>) -> ParseAttempt<T>,
+        syncDirectory: (File) -> Unit = {}
+    ): DurableReadResult<T> {
         val parent = targetFile.parentFile
-        if (parent != null) {
-            // An orphan .tmp file indicates an interrupted write before rename; discard it.
-            val orphanTmp = File(parent, "${targetFile.name}$TMP_SUFFIX")
-            if (orphanTmp.exists()) {
-                runCatching { orphanTmp.delete() }
-            }
-            val bakFile = File(parent, "${targetFile.name}$BAK_SUFFIX")
-            if (!targetFile.exists() && bakFile.exists()) {
-                bakFile.renameTo(targetFile)
-            } else if (targetFile.exists() && bakFile.exists()) {
-                runCatching { bakFile.delete() }
+            ?: throw SyncPersistenceReadException("$label path has no parent directory: ${targetFile.name}")
+        if (parent.exists() && !parent.isDirectory) {
+            throw SyncPersistenceReadException("$label parent path is not a directory: ${parent.name}")
+        }
+
+        val bakFile = bakFileFor(targetFile)
+        val tmpFile = tmpFileFor(targetFile)
+        val bakTmpFile = File(parent, "${targetFile.name}$BAK_TMP_SUFFIX")
+        val recoverTmpFile = File(parent, "${targetFile.name}$RECOVER_TMP_SUFFIX")
+
+        val primaryExists = targetFile.exists()
+        val bakExists = bakFile.exists()
+        val tmpExists = tmpFile.exists()
+
+        if (!primaryExists && !bakExists && !tmpExists) {
+            // Best-effort cleanup of abandoned internal staging temps when no journal exists.
+            if (bakTmpFile.exists()) runCatching { bakTmpFile.delete() }
+            if (recoverTmpFile.exists()) runCatching { recoverTmpFile.delete() }
+            return DurableReadResult.Absent
+        }
+
+        // 1) Inspect primary file first (authoritative newest version when valid).
+        var primaryFailure: ParseAttempt<Nothing>? = null
+        if (primaryExists) {
+            when (val attempt = readAndParse(targetFile, parse)) {
+                is ParseAttempt.Parsed -> {
+                    // Only AFTER confirming primary is valid, remove leftover staging/temp files.
+                    cleanupTempFiles(tmpFile, bakTmpFile, recoverTmpFile)
+                    return DurableReadResult.Valid(attempt.value)
+                }
+                is ParseAttempt.Corrupt -> primaryFailure = attempt
+                is ParseAttempt.IoFailure -> primaryFailure = attempt
             }
         }
-        if (!targetFile.exists() || !targetFile.isFile) {
-            return emptyList()
+
+        // 2) Primary absent, corrupt, or unreadable -> validate backup copy BEFORE touching anything.
+        var bakFailure: ParseAttempt<Nothing>? = null
+        if (bakExists) {
+            when (val attempt = readAndParse(bakFile, parse)) {
+                is ParseAttempt.Parsed -> {
+                    // Best-effort atomic promotion of verified backup back to primary.
+                    // Never delete bakFile here; if promotion fails, bakFile remains intact.
+                    if (!targetFile.exists() || targetFile.isFile) {
+                        runCatching {
+                            val backupBytes = bakFile.readBytes()
+                            writeBytesSynced(recoverTmpFile, backupBytes)
+                            replaceAtomically(recoverTmpFile, targetFile, preserveExistingAsBackup = false)
+                            syncDirectory(parent)
+                        }.onFailure {
+                            runCatching { recoverTmpFile.delete() }
+                        }
+                    }
+                    // Verified backup exists -> safe to discard incomplete orphan .tmp files.
+                    cleanupTempFiles(tmpFile, bakTmpFile, recoverTmpFile)
+                    return DurableReadResult.RecoveredFromBackup(attempt.value)
+                }
+                is ParseAttempt.Corrupt -> bakFailure = attempt
+                is ParseAttempt.IoFailure -> bakFailure = attempt
+            }
         }
-        return targetFile.readLines(StandardCharsets.UTF_8)
+
+        // 3) No verified valid copy exists -> PRESERVE ALL existing files intact and throw explicitly.
+        val ioCause = (primaryFailure as? ParseAttempt.IoFailure)?.error
+            ?: (bakFailure as? ParseAttempt.IoFailure)?.error
+        if (ioCause != null) {
+            throw SyncPersistenceReadException(
+                message = "$label could not be read (${targetFile.name}): ${ioCause.javaClass.simpleName}",
+                cause = ioCause
+            )
+        }
+
+        val reasonSummary = buildList {
+            if (primaryFailure is ParseAttempt.Corrupt) add("primary=${primaryFailure.reason}")
+            if (bakFailure is ParseAttempt.Corrupt) add("backup=${bakFailure.reason}")
+            if (!primaryExists && !bakExists && tmpExists) {
+                add("only_uncommitted_tmp_present")
+            }
+        }.joinToString(", ").ifEmpty { "corrupt_or_unrecoverable" }
+
+        throw SyncPersistenceCorruptException(
+            message = "$label is corrupt and no valid backup is available (${targetFile.name}: $reasonSummary)"
+        )
     }
 
     fun deleteDurable(
@@ -91,18 +233,111 @@ internal object AtomicFileIo {
         syncDirectory: (File) -> Unit = {}
     ) {
         val parent = targetFile.parentFile
+        var deletedAny = false
         if (parent != null) {
-            val tmpFile = File(parent, "${targetFile.name}$TMP_SUFFIX")
-            if (tmpFile.exists()) runCatching { tmpFile.delete() }
-            val bakFile = File(parent, "${targetFile.name}$BAK_SUFFIX")
-            if (bakFile.exists()) runCatching { bakFile.delete() }
+            val auxFiles = listOf(
+                tmpFileFor(targetFile),
+                File(parent, "${targetFile.name}$BAK_TMP_SUFFIX"),
+                File(parent, "${targetFile.name}$RECOVER_TMP_SUFFIX")
+            )
+            for (aux in auxFiles) {
+                if (aux.exists()) {
+                    runCatching { aux.delete() }
+                }
+            }
+            val bakFile = bakFileFor(targetFile)
+            if (bakFile.exists()) {
+                if (!bakFile.delete()) {
+                    throw IOException("Failed to delete durable backup file: ${bakFile.name}")
+                }
+                deletedAny = true
+            }
         }
         if (targetFile.exists()) {
             if (!targetFile.delete()) {
                 throw IOException("Failed to delete durable file: ${targetFile.name}")
             }
-            if (parent != null) {
-                syncDirectory(parent)
+            deletedAny = true
+        }
+        if (deletedAny && parent != null) {
+            syncDirectory(parent)
+        }
+    }
+
+    private fun encodeLines(lines: List<String>): ByteArray = buildString {
+        for (line in lines) {
+            append(line)
+            append('\n')
+        }
+    }.toByteArray(StandardCharsets.UTF_8)
+
+    private fun writeBytesSynced(file: File, bytes: ByteArray) {
+        try {
+            FileOutputStream(file, false).use { fos ->
+                fos.write(bytes)
+                fos.flush()
+                // FileChannel.force(true) invokes fsync on both file contents and metadata (API 1+).
+                fos.channel.force(true)
+            }
+        } catch (t: Throwable) {
+            runCatching { file.delete() }
+            if (t is IOException) throw t
+            throw IOException("Failed to durably write temp file: ${file.name}", t)
+        }
+    }
+
+    private fun replaceAtomically(
+        sourceTmp: File,
+        target: File,
+        preserveExistingAsBackup: Boolean
+    ) {
+        if (sourceTmp.renameTo(target)) {
+            return
+        }
+        // Fallback for non-POSIX filesystems (e.g. Windows hosts) where rename over existing fails.
+        // On Linux/Android ext4/f2fs, rename(2) atomically replaces target above in a single call.
+        val parent = target.parentFile
+            ?: throw IOException("Target file has no parent directory: ${target.name}")
+        val swapFile = File(parent, "${target.name}.swap")
+        if (swapFile.exists()) swapFile.delete()
+        val movedExisting = target.exists() && target.renameTo(swapFile)
+        if (!sourceTmp.renameTo(target)) {
+            if (movedExisting) swapFile.renameTo(target)
+            runCatching { sourceTmp.delete() }
+            throw IOException("Failed to atomically replace durable file: ${target.name}")
+        }
+        if (movedExisting) {
+            if (preserveExistingAsBackup && !bakFileFor(target).exists()) {
+                if (!swapFile.renameTo(bakFileFor(target))) {
+                    runCatching { swapFile.delete() }
+                }
+            } else {
+                runCatching { swapFile.delete() }
+            }
+        }
+    }
+
+    private fun <T> readAndParse(
+        file: File,
+        parse: (List<String>) -> ParseAttempt<T>
+    ): ParseAttempt<T> {
+        if (!file.isFile) {
+            return ParseAttempt.IoFailure(IOException("Path is not a regular file: ${file.name}"))
+        }
+        val lines = try {
+            file.readLines(StandardCharsets.UTF_8)
+        } catch (t: IOException) {
+            return ParseAttempt.IoFailure(t)
+        } catch (t: SecurityException) {
+            return ParseAttempt.IoFailure(t)
+        }
+        return parse(lines)
+    }
+
+    private fun cleanupTempFiles(vararg files: File) {
+        for (file in files) {
+            if (file.exists()) {
+                runCatching { file.delete() }
             }
         }
     }
@@ -113,10 +348,13 @@ internal object AtomicFileIo {
  *
  * - Each Firebase UID is isolated in its own file (`scopes_<sha256(uid)>.journal`), avoiding
  *   cross-user file contention, path traversal, and single-XML corruption risks.
- * - Every write calls `flush()` + `FileDescriptor.sync()` on a temp file in the same directory
+ * - Preserves the last verified-valid file as `.bak` before replacing the primary copy.
+ * - Every write calls `flush()` + `FileChannel.force(true)` on a temp file in the same directory
  *   before atomic rename (`rename(2)`), plus optional best-effort parent directory `fsync`.
- * - Throws [IOException] if durable persistence fails so callers never submit an unjournaled
- *   mutation to Firebase.
+ * - **Never** masks I/O errors or corruption as an empty list: [loadScopes] and
+ *   [readScopesDetailed] recover safely from a verified `.bak` when primary is missing/corrupt,
+ *   and throw [SyncPersistenceReadException] or [SyncPersistenceCorruptException] while leaving
+ *   all existing files intact when no valid copy exists.
  * - Stores ONLY versioned [CloudReconciliationScope.serialize] lines (IDs, timestamps, flags,
  *   SHA-256 digests — zero plaintext user conversation content).
  */
@@ -126,23 +364,29 @@ class AtomicFilePendingReconciliationStore(
 ) : PendingReconciliationStore {
     private val lock = Any()
 
-    override fun loadScopes(uid: String): List<CloudReconciliationScope> {
-        if (uid.isBlank()) return emptyList()
+    /**
+     * Reads scopes with full status distinction ([DurableReadResult.Absent],
+     * [DurableReadResult.Valid], or [DurableReadResult.RecoveredFromBackup]).
+     * Throws [SyncPersistenceReadException] or [SyncPersistenceCorruptException] on failure.
+     */
+    fun readScopesDetailed(uid: String): DurableReadResult<List<CloudReconciliationScope>> {
+        if (uid.isBlank()) return DurableReadResult.Absent
         return synchronized(lock) {
-            val lines = runCatching { AtomicFileIo.readUtf8Lines(fileForUid(uid)) }
-                .getOrElse { emptyList() }
-            if (lines.isEmpty() || lines.first().trim() != HEADER_V1) {
-                return@synchronized emptyList()
-            }
-            lines.drop(1)
-                .asSequence()
-                .map { it.trim() }
-                .filter { it.isNotEmpty() }
-                .mapNotNull(CloudReconciliationScope::deserialize)
-                .distinct()
-                .toList()
+            AtomicFileIo.readValidatedWithRecovery(
+                targetFile = fileForUid(uid),
+                label = "Reconciliation journal",
+                parse = ::parseScopeLines,
+                syncDirectory = syncDirectory
+            )
         }
     }
+
+    override fun loadScopes(uid: String): List<CloudReconciliationScope> =
+        when (val result = readScopesDetailed(uid)) {
+            DurableReadResult.Absent -> emptyList()
+            is DurableReadResult.Valid -> result.value
+            is DurableReadResult.RecoveredFromBackup -> result.value
+        }
 
     override fun saveScopes(uid: String, scopes: List<CloudReconciliationScope>) {
         require(uid.isNotBlank()) { "uid must not be blank" }
@@ -155,7 +399,12 @@ class AtomicFilePendingReconciliationStore(
                 val lines = ArrayList<String>(serialized.size + 1)
                 lines.add(HEADER_V1)
                 lines.addAll(serialized)
-                AtomicFileIo.writeUtf8Atomic(target, lines, syncDirectory)
+                AtomicFileIo.writeUtf8Atomic(
+                    targetFile = target,
+                    lines = lines,
+                    parseExisting = ::parseScopeLines,
+                    syncDirectory = syncDirectory
+                )
             }
         }
     }
@@ -170,6 +419,33 @@ class AtomicFilePendingReconciliationStore(
     internal fun fileForUid(uid: String): File =
         File(directory, "$FILE_PREFIX${ReconciliationHash.sha256Hex(uid)}$FILE_SUFFIX")
 
+    internal fun backupFileForUid(uid: String): File =
+        AtomicFileIo.bakFileFor(fileForUid(uid))
+
+    internal fun tempFileForUid(uid: String): File =
+        AtomicFileIo.tmpFileFor(fileForUid(uid))
+
+    private fun parseScopeLines(lines: List<String>): AtomicFileIo.ParseAttempt<List<CloudReconciliationScope>> {
+        if (lines.isEmpty()) {
+            return AtomicFileIo.ParseAttempt.Corrupt("empty_file")
+        }
+        val header = lines.first().trim()
+        if (header != HEADER_V1) {
+            return AtomicFileIo.ParseAttempt.Corrupt("invalid_header")
+        }
+        val dataLines = lines.drop(1).map { it.trim() }.filter { it.isNotEmpty() }
+        if (dataLines.isEmpty()) {
+            return AtomicFileIo.ParseAttempt.Corrupt("missing_entries")
+        }
+        val scopes = ArrayList<CloudReconciliationScope>(dataLines.size)
+        for ((idx, line) in dataLines.withIndex()) {
+            val parsed = CloudReconciliationScope.deserialize(line)
+                ?: return AtomicFileIo.ParseAttempt.Corrupt("malformed_entry_line_${idx + 2}")
+            scopes.add(parsed)
+        }
+        return AtomicFileIo.ParseAttempt.Parsed(scopes.distinct())
+    }
+
     companion object {
         internal const val HEADER_V1 = "QELION_JOURNAL_V1"
         private const val FILE_PREFIX = "scopes_"
@@ -181,6 +457,9 @@ class AtomicFilePendingReconciliationStore(
  * Transparent one-time migration wrapper that imports any legacy `SharedPreferences` entries
  * written by previous QELION releases into [primary] (durable atomic file store), clearing the
  * legacy record ONLY AFTER [primary.saveScopes] completes durably without throwing.
+ *
+ * If [primary.loadScopes] throws (e.g. corrupt/unreadable journal), the exception propagates
+ * immediately without touching or deleting the legacy `SharedPreferences` data.
  */
 class MigratingPendingReconciliationStore(
     private val primary: PendingReconciliationStore,
@@ -250,6 +529,10 @@ interface MigrationIdMapStore {
 
 /**
  * Durable, atomic, per-UID file-backed [MigrationIdMapStore].
+ *
+ * Never masks I/O errors or corrupt mapping files as an empty map; recovers safely from `.bak`
+ * when primary is missing/corrupt and throws [SyncPersistenceReadException] or
+ * [SyncPersistenceCorruptException] while preserving all files intact if no valid copy exists.
  */
 class AtomicFileMigrationIdMapStore(
     private val directory: File,
@@ -257,29 +540,29 @@ class AtomicFileMigrationIdMapStore(
 ) : MigrationIdMapStore {
     private val lock = Any()
 
-    override fun loadMappings(uid: String): Map<String, String> {
-        if (uid.isBlank()) return emptyMap()
+    /**
+     * Reads mappings with full status distinction ([DurableReadResult.Absent],
+     * [DurableReadResult.Valid], or [DurableReadResult.RecoveredFromBackup]).
+     * Throws [SyncPersistenceReadException] or [SyncPersistenceCorruptException] on failure.
+     */
+    fun readMappingsDetailed(uid: String): DurableReadResult<Map<String, String>> {
+        if (uid.isBlank()) return DurableReadResult.Absent
         return synchronized(lock) {
-            val lines = runCatching { AtomicFileIo.readUtf8Lines(fileForUid(uid)) }
-                .getOrElse { emptyList() }
-            if (lines.isEmpty() || lines.first().trim() != HEADER_V1) {
-                return@synchronized emptyMap()
-            }
-            val result = LinkedHashMap<String, String>()
-            for (raw in lines.drop(1)) {
-                val trimmed = raw.trim()
-                if (trimmed.isEmpty()) continue
-                val parts = trimmed.split('|')
-                if (parts.size != 3) continue
-                val key = "${parts[0]}|${parts[1]}"
-                val targetId = parts[2]
-                if (KEY_REGEX.matches(key) && LocalMigrationCoordinator.isValidFirestoreId(targetId)) {
-                    result[key] = targetId
-                }
-            }
-            result
+            AtomicFileIo.readValidatedWithRecovery(
+                targetFile = fileForUid(uid),
+                label = "Migration ID map",
+                parse = ::parseMappingLines,
+                syncDirectory = syncDirectory
+            )
         }
     }
+
+    override fun loadMappings(uid: String): Map<String, String> =
+        when (val result = readMappingsDetailed(uid)) {
+            DurableReadResult.Absent -> emptyMap()
+            is DurableReadResult.Valid -> result.value
+            is DurableReadResult.RecoveredFromBackup -> result.value
+        }
 
     override fun saveMappings(uid: String, mappings: Map<String, String>) {
         require(uid.isNotBlank()) { "uid must not be blank" }
@@ -298,7 +581,12 @@ class AtomicFileMigrationIdMapStore(
                 }
                 lines.add("$key|$targetId")
             }
-            AtomicFileIo.writeUtf8Atomic(target, lines, syncDirectory)
+            AtomicFileIo.writeUtf8Atomic(
+                targetFile = target,
+                lines = lines,
+                parseExisting = ::parseMappingLines,
+                syncDirectory = syncDirectory
+            )
         }
     }
 
@@ -311,6 +599,43 @@ class AtomicFileMigrationIdMapStore(
 
     internal fun fileForUid(uid: String): File =
         File(directory, "$FILE_PREFIX${ReconciliationHash.sha256Hex(uid)}$FILE_SUFFIX")
+
+    internal fun backupFileForUid(uid: String): File =
+        AtomicFileIo.bakFileFor(fileForUid(uid))
+
+    internal fun tempFileForUid(uid: String): File =
+        AtomicFileIo.tmpFileFor(fileForUid(uid))
+
+    private fun parseMappingLines(lines: List<String>): AtomicFileIo.ParseAttempt<Map<String, String>> {
+        if (lines.isEmpty()) {
+            return AtomicFileIo.ParseAttempt.Corrupt("empty_file")
+        }
+        val header = lines.first().trim()
+        if (header != HEADER_V1) {
+            return AtomicFileIo.ParseAttempt.Corrupt("invalid_header")
+        }
+        val dataLines = lines.drop(1).map { it.trim() }.filter { it.isNotEmpty() }
+        if (dataLines.isEmpty()) {
+            return AtomicFileIo.ParseAttempt.Corrupt("missing_entries")
+        }
+        val result = LinkedHashMap<String, String>(dataLines.size)
+        for ((idx, trimmed) in dataLines.withIndex()) {
+            val parts = trimmed.split('|')
+            if (parts.size != 3) {
+                return AtomicFileIo.ParseAttempt.Corrupt("malformed_entry_line_${idx + 2}")
+            }
+            val key = "${parts[0]}|${parts[1]}"
+            val targetId = parts[2]
+            if (!KEY_REGEX.matches(key) || !LocalMigrationCoordinator.isValidFirestoreId(targetId)) {
+                return AtomicFileIo.ParseAttempt.Corrupt("invalid_mapping_line_${idx + 2}")
+            }
+            val previous = result.put(key, targetId)
+            if (previous != null && previous != targetId) {
+                return AtomicFileIo.ParseAttempt.Corrupt("conflicting_duplicate_key_line_${idx + 2}")
+            }
+        }
+        return AtomicFileIo.ParseAttempt.Parsed(result)
+    }
 
     companion object {
         internal const val HEADER_V1 = "QELION_MIG_ID_MAP_V1"
@@ -327,6 +652,8 @@ class AtomicFileMigrationIdMapStore(
  * - Already-valid Firestore IDs pass through unchanged (zero disk overhead, full compatibility).
  * - Invalid local IDs receive a single stable valid Firestore ID saved **durably** via [store]
  *   **before** being returned to the migration uploader.
+ * - **Never** treats an unreadable or corrupted mapping store as empty: propagates the read error
+ *   without invoking [idGenerator] and without overwriting or deleting existing disk files.
  * - Original Room primary keys are never mutated.
  * - Retries and process restarts reload and reuse the exact same Firestore document ID so neither
  *   duplicate uploads nor permanently stuck `Source.SERVER` verifications occur.
@@ -339,7 +666,14 @@ class StableMigrationIdResolver(
 ) {
     private val lock = Any()
     private var loaded = false
+    private var lastReadFailure: Throwable? = null
     private val cachedMappings = LinkedHashMap<String, String>()
+
+    val isCorruptOrUnreadable: Boolean
+        get() = synchronized(lock) { lastReadFailure != null }
+
+    val lastReadError: Throwable?
+        get() = synchronized(lock) { lastReadFailure }
 
     fun ensureLoaded() {
         synchronized(lock) {
@@ -350,6 +684,9 @@ class StableMigrationIdResolver(
     /**
      * Returns [localId] if already valid for Firestore, or the persisted mapped Firestore ID if
      * one has already been allocated for ([kind], [localId]); otherwise `null`.
+     *
+     * Throws [SyncPersistenceException] / [IOException] if an existing mapping file is corrupt or
+     * unreadable — never returns `null` to mask a read error.
      */
     fun lookupExisting(kind: MigrationEntityKind, localId: String): String? {
         if (LocalMigrationCoordinator.isValidFirestoreId(localId)) return localId
@@ -362,6 +699,8 @@ class StableMigrationIdResolver(
     /**
      * Returns [lookupExisting] or falls back to [localId] (which remains recognizable as invalid
      * by `LocalMigrationCoordinator.isValidFirestoreId`).
+     *
+     * Propagates read errors instead of treating a corrupt map as unmapped.
      */
     fun lookupOrOriginal(kind: MigrationEntityKind, localId: String): String =
         lookupExisting(kind, localId) ?: localId
@@ -369,6 +708,9 @@ class StableMigrationIdResolver(
     /**
      * Resolves [localId] to a valid Firestore document ID, allocating and durably persisting a
      * stable mapping on first encounter for invalid local IDs.
+     *
+     * Never invokes [idGenerator] and never overwrites disk if the existing mapping store fails
+     * to load cleanly.
      */
     fun resolveOrAllocate(kind: MigrationEntityKind, localId: String): String {
         if (LocalMigrationCoordinator.isValidFirestoreId(localId)) return localId
@@ -391,6 +733,9 @@ class StableMigrationIdResolver(
     /**
      * Pre-allocates and durably persists mappings for any unmapped invalid IDs across a batch in
      * a **single** atomic `fsync()` write strictly before Firestore batch uploads begin.
+     *
+     * Always verifies that existing mappings can be loaded cleanly first so a corrupt/unreadable
+     * map halts migration rather than generating duplicate UUIDs.
      */
     fun prepareMappings(
         conversationIds: Collection<String>,
@@ -429,20 +774,43 @@ class StableMigrationIdResolver(
     /**
      * Deletes persisted mappings for [uid] **only after** local Room migration has been confirmed
      * on `Source.SERVER` and local Room tables have been cleared.
+     *
+     * Refuses to delete files while [lastReadError] indicates an unreadable/corrupt mapping store.
      */
     fun clear() {
         synchronized(lock) {
+            val activeFailure = lastReadFailure
+            if (!loaded && activeFailure != null) {
+                throw SyncPersistenceReadException(
+                    "Refusing to clear unreadable/corrupt migration ID map",
+                    activeFailure
+                )
+            }
             store?.clear(uid)
             cachedMappings.clear()
             loaded = true
+            lastReadFailure = null
         }
     }
 
     private fun ensureLoadedLocked() {
         if (loaded) return
+        val backingStore = store
+        if (backingStore == null) {
+            loaded = true
+            lastReadFailure = null
+            return
+        }
+        val loadedMap = try {
+            backingStore.loadMappings(uid)
+        } catch (t: Throwable) {
+            lastReadFailure = t
+            throw t
+        }
         cachedMappings.clear()
-        store?.loadMappings(uid)?.let { cachedMappings.putAll(it) }
+        cachedMappings.putAll(loadedMap)
         loaded = true
+        lastReadFailure = null
     }
 
     private fun allocateUniqueValidId(usedTargets: Set<String>): String {

@@ -103,6 +103,7 @@ class CloudSyncStateTracker(
     private var lastSnapshotHasPendingWrites: Boolean = false
     private var hasWriteError: Boolean = false
     private var hasStreamError: Boolean = false
+    private var hasJournalError: Boolean = false
     private val pendingReconciliations = LinkedHashMap<Long, ReconciliationRequirement>()
 
     private val _status = MutableStateFlow(initialStatus)
@@ -119,6 +120,9 @@ class CloudSyncStateTracker(
 
     val hasUncertainCancellation: Boolean
         get() = synchronized(lock) { pendingReconciliations.isNotEmpty() }
+
+    val hasJournalPersistenceError: Boolean
+        get() = synchronized(lock) { hasJournalError }
 
     val pendingReconciliationRequirements: List<ReconciliationRequirement>
         get() = synchronized(lock) { pendingReconciliations.values.toList() }
@@ -143,6 +147,7 @@ class CloudSyncStateTracker(
             lastSnapshotHasPendingWrites = false
             hasWriteError = false
             hasStreamError = false
+            hasJournalError = false
             pendingReconciliations.clear()
             _hasPendingReconciliations.value = false
             _pendingReconciliationVersion.value = 0L
@@ -365,9 +370,29 @@ class CloudSyncStateTracker(
         }
     }
 
+    /**
+     * Marks the durable reconciliation journal as unreadable or corrupt for [expectedSessionId].
+     * Never cleared by generic snapshots ([onSnapshotMetadata]) or new writes ([beginWrite]);
+     * cleared only by [onJournalRecovered] after a verified durable read or by [switchSession].
+     */
+    fun onJournalReadFailure(expectedSessionId: String?): Boolean = synchronized(lock) {
+        if (expectedSessionId != activeSessionId) return false
+        hasJournalError = true
+        recomputeLocked()
+        true
+    }
+
+    /** Clears the journal persistence error state after a verified durable read succeeds. */
+    fun onJournalRecovered(expectedSessionId: String?): Boolean = synchronized(lock) {
+        if (expectedSessionId != activeSessionId || !hasJournalError) return false
+        hasJournalError = false
+        recomputeLocked()
+        true
+    }
+
     private fun recomputeLocked() {
         _status.value = when {
-            hasWriteError || hasStreamError -> CloudSyncStatus.ERROR
+            hasWriteError || hasStreamError || hasJournalError -> CloudSyncStatus.ERROR
             pendingWrites > 0 -> CloudSyncStatus.SYNCING
             pendingReconciliations.isNotEmpty() -> CloudSyncStatus.SYNCING
             !hasReceivedServerSnapshot -> CloudSyncStatus.SYNCING

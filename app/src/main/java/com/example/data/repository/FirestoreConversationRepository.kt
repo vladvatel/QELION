@@ -289,9 +289,17 @@ private fun createAndroidDurableReconciliationStore(
                 LEGACY_RECONCILIATION_PREFS,
                 Context.MODE_PRIVATE
             )
-            prefs.getStringSet("$LEGACY_RECONCILIATION_KEY_PREFIX$uid", null)
-                ?.mapNotNull(CloudReconciliationScope::deserialize)
-                .orEmpty()
+            val rawSet = prefs.getStringSet("$LEGACY_RECONCILIATION_KEY_PREFIX$uid", null)
+                ?: return@MigratingPendingReconciliationStore emptyList()
+            val parsed = ArrayList<CloudReconciliationScope>(rawSet.size)
+            for (raw in rawSet) {
+                val scope = CloudReconciliationScope.deserialize(raw)
+                    ?: throw SyncPersistenceCorruptException(
+                        "Legacy SharedPreferences reconciliation entry is corrupt"
+                    )
+                parsed.add(scope)
+            }
+            parsed
         },
         clearLegacyScopes = { uid ->
             val prefs = appContext.getSharedPreferences(
@@ -1460,8 +1468,10 @@ class FirestoreConversationRepository(
                     break
                 }
                 recheckPendingAfterPass.set(false)
+                // Propagate read/corruption errors so an unreadable journal is never mistaken for
+                // a completed reconciliation with zero pending entries.
                 withContext(ioDispatcher) {
-                    runCatching { journal.ensureRestoredForSession(expectedUid) }
+                    journal.ensureRestoredForSession(expectedUid)
                 }
                 val versionBefore = syncTracker.pendingReconciliationVersion.value
                 val requirements = syncTracker.pendingReconciliationRequirements
@@ -1618,7 +1628,13 @@ class FirestoreConversationRepository(
                 val convDao = localDatabase.conversationDao()
                 val factDao = localDatabase.memoryFactDao()
                 val idResolver = resolverFor(uid)
-                withContext(ioDispatcher) { idResolver.ensureLoaded() }
+                try {
+                    withContext(ioDispatcher) { idResolver.ensureLoaded() }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    return ReconciliationOutcome.Failed(error = e, isPermissionError = false)
+                }
                 CloudOperationReconciler.reconcileLocalToCloudMigration(
                     profileExistsOnServer = {
                         userDocRef(uid).get(Source.SERVER).await().exists()

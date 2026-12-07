@@ -521,26 +521,39 @@ class PendingReconciliationJournal(
     private val lock = Any()
     private val inFlightScopes = LinkedHashMap<Long, Pair<String, CloudReconciliationScope>>()
     private val restoredUids = HashSet<String>()
+    private val unreadableUids = HashMap<String, Throwable>()
 
     val inFlightCount: Int
         get() = synchronized(lock) { inFlightScopes.size }
+
+    fun isJournalUnreadable(uid: String): Boolean =
+        synchronized(lock) { uid in unreadableUids }
+
+    fun lastReadError(uid: String): Throwable? =
+        synchronized(lock) { unreadableUids[uid] }
 
     /**
      * Loads any persisted scopes for [uid] from [store] and registers them as
      * [ReconciliationOrigin.RESTORED], skipping scopes that are currently active in
      * [inFlightScopes] for [uid] so a live write is never prematurely duplicated as restored.
+     *
+     * On read/corruption failure, marks the journal unreadable (moving [tracker] to
+     * [CloudSyncStatus.ERROR]), leaves existing files untouched, and rethrows the exception.
      */
     fun restoreForSession(uid: String) {
         val backingStore = store ?: return
         synchronized(lock) {
             restoreFromStoreLocked(uid, backingStore)
             restoredUids.add(uid)
+            unreadableUids.remove(uid)
+            tracker.onJournalRecovered(uid)
         }
     }
 
     /**
      * Idempotent startup restore that loads persisted scopes for [uid] once per journal instance.
      * Safe to invoke concurrently from background initialization and before the first write.
+     * Retries loading if a previous attempt failed with a read/corruption error.
      */
     fun ensureRestoredForSession(uid: String) {
         synchronized(lock) {
@@ -552,9 +565,10 @@ class PendingReconciliationJournal(
      * Registers [scope] in [tracker] AND persists it durably under [uid] strictly BEFORE the
      * caller submits the write to Firebase.
      *
-     * If durable persistence fails (throws), rolls back the in-flight entry and finalizes the
-     * token as [WriteOutcome.FAILED] so `pendingWriteCount` is never leaked and the caller does
-     * not dispatch an unjournaled write to Firebase.
+     * If reading an existing journal fails (corrupt/unreadable), refuses to overwrite disk,
+     * leaves `pendingWriteCount` unchanged, notifies [tracker], and rethrows so Firebase is never
+     * called. If durable persistence fails (throws), rolls back the in-flight entry and finalizes
+     * the token as [WriteOutcome.FAILED].
      */
     fun beginPreventiveWrite(
         uid: String,
@@ -579,8 +593,8 @@ class PendingReconciliationJournal(
      * Records an already-created [token] (e.g. from `executeTrackedServerOperation`) in the
      * preventive journal and persists it durably before the server operation's body begins.
      *
-     * On persistence failure, removes the in-flight entry and rethrows so the server operation
-     * never starts without a durable journal record.
+     * On read or persistence failure, removes the in-flight entry and rethrows so the server
+     * operation never starts without a durable journal record and existing files stay intact.
      */
     fun recordInFlightToken(token: CloudSyncStateTracker.WriteToken) {
         val uid = token.sessionId ?: return
@@ -598,10 +612,12 @@ class PendingReconciliationJournal(
 
     private fun ensureRestoredLocked(uid: String) {
         val backingStore = store ?: return
-        if (uid in restoredUids) return
+        if (uid in restoredUids && uid !in unreadableUids) return
         if (tracker.currentSessionId != uid) return
         restoreFromStoreLocked(uid, backingStore)
         restoredUids.add(uid)
+        unreadableUids.remove(uid)
+        tracker.onJournalRecovered(uid)
     }
 
     private fun restoreFromStoreLocked(uid: String, backingStore: PendingReconciliationStore) {
@@ -610,7 +626,14 @@ class PendingReconciliationJournal(
             .filter { it.first == uid }
             .map { it.second }
             .toSet()
-        backingStore.loadScopes(uid).forEach { restoredScope ->
+        val loaded = try {
+            backingStore.loadScopes(uid)
+        } catch (t: Throwable) {
+            unreadableUids[uid] = t
+            tracker.onJournalReadFailure(uid)
+            throw t
+        }
+        loaded.forEach { restoredScope ->
             if (restoredScope !in activeForUid) {
                 tracker.registerRestoredReconciliation(restoredScope, uid)
             }
@@ -763,6 +786,16 @@ class PendingReconciliationJournal(
 
     private fun persistLocked(uid: String) {
         val backingStore = store ?: return
+        val activeReadFailure = unreadableUids[uid]
+        if (activeReadFailure != null) {
+            throw SyncPersistenceReadException(
+                "Refusing to overwrite unreadable/corrupt reconciliation journal",
+                activeReadFailure
+            )
+        }
+        if (uid !in restoredUids && tracker.currentSessionId == uid) {
+            ensureRestoredLocked(uid)
+        }
         val combined = LinkedHashSet<CloudReconciliationScope>()
         for ((entryUid, scope) in inFlightScopes.values) {
             if (entryUid == uid) {

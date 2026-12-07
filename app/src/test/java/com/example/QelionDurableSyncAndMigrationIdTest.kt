@@ -8,16 +8,21 @@ import com.example.data.repository.AtomicFilePendingReconciliationStore
 import com.example.data.repository.CloudOperationReconciler
 import com.example.data.repository.CloudReconciliationScope
 import com.example.data.repository.CloudSyncStateTracker
+import com.example.data.repository.DurableReadResult
 import com.example.data.repository.LocalMigrationCoordinator
 import com.example.data.repository.MigratingPendingReconciliationStore
 import com.example.data.repository.MigrationEntityKind
 import com.example.data.repository.MigrationIdMapStore
 import com.example.data.repository.PaginatedCloudMigrationRunner
 import com.example.data.repository.PendingReconciliationJournal
+import com.example.data.repository.PendingReconciliationStore
 import com.example.data.repository.ReconciliationHash
 import com.example.data.repository.ReconciliationOrigin
 import com.example.data.repository.ReconciliationOutcome
 import com.example.data.repository.StableMigrationIdResolver
+import com.example.data.repository.SyncPersistenceCorruptException
+import com.example.data.repository.SyncPersistenceErrorKind
+import com.example.data.repository.SyncPersistenceReadException
 import com.example.data.repository.WriteOutcome
 import com.example.data.repository.executeTrackedServerOperation
 import com.example.ui.components.CloudSyncStatus
@@ -32,9 +37,11 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -1044,5 +1051,655 @@ class QelionDurableSyncAndMigrationIdTest {
         }
         assertTrue(mapSaveFailed)
         assertNull(failingResolver.lookupExisting(MigrationEntityKind.CONVERSATION, "bad/new"))
+    }
+
+    // -------------------------------------------------------------------------
+    // Read-safety and recovery hardening tests (R1–R10)
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun `R1 absent journal and ID map initialize legitimately without error`() {
+        val storageDir = File(tempFolder.root, "read_safety_r1_absent")
+        val journalStore = AtomicFilePendingReconciliationStore(storageDir)
+        val mapStore = AtomicFileMigrationIdMapStore(storageDir)
+
+        assertEquals(DurableReadResult.Absent, journalStore.readScopesDetailed("uid-alice"))
+        assertEquals(emptyList<CloudReconciliationScope>(), journalStore.loadScopes("uid-alice"))
+        assertEquals(DurableReadResult.Absent, mapStore.readMappingsDetailed("uid-alice"))
+        assertEquals(emptyMap<String, String>(), mapStore.loadMappings("uid-alice"))
+
+        val tracker = CloudSyncStateTracker(initialSessionId = "uid-alice")
+        val journal = PendingReconciliationJournal(tracker, journalStore)
+        journal.restoreForSession("uid-alice")
+
+        assertFalse(journal.isJournalUnreadable("uid-alice"))
+        assertNull(journal.lastReadError("uid-alice"))
+        assertFalse(tracker.hasJournalPersistenceError)
+        assertFalse(tracker.hasPendingReconciliations.value)
+
+        tracker.onSnapshotMetadata(hasPendingWrites = false, isFromCache = false)
+        assertEquals(CloudSyncStatus.SYNCED, tracker.status.value)
+    }
+
+    @Test
+    fun `R2 valid journal and ID map read cleanly and preserve previous verified copy as backup`() {
+        val storageDir = File(tempFolder.root, "read_safety_r2_valid")
+        val journalStore = AtomicFilePendingReconciliationStore(storageDir)
+        val mapStore = AtomicFileMigrationIdMapStore(storageDir)
+
+        val s1 = CloudReconciliationScope.DeleteConversation("conv-1")
+        val s2 = CloudReconciliationScope.SaveMessage("conv-1", "msg-9", 1234L)
+        journalStore.saveScopes("uid-alice", listOf(s1))
+        assertFalse(journalStore.backupFileForUid("uid-alice").exists())
+
+        journalStore.saveScopes("uid-alice", listOf(s1, s2))
+        val bakFile = journalStore.backupFileForUid("uid-alice")
+        assertTrue("Second write must preserve prior verified journal as .bak", bakFile.exists())
+        val bakLines = bakFile.readLines(StandardCharsets.UTF_8)
+        assertEquals(listOf(AtomicFilePendingReconciliationStore.HEADER_V1, s1.serialize()), bakLines)
+
+        val reloadedJournal = AtomicFilePendingReconciliationStore(storageDir)
+        assertEquals(
+            DurableReadResult.Valid(listOf(s1, s2)),
+            reloadedJournal.readScopesDetailed("uid-alice")
+        )
+
+        val k1 = StableMigrationIdResolver.opaqueKey(MigrationEntityKind.CONVERSATION, "bad/1")
+        val k2 = StableMigrationIdResolver.opaqueKey(MigrationEntityKind.MESSAGE, "bad/2")
+        mapStore.saveMappings("uid-alice", mapOf(k1 to "valid-conv-1"))
+        mapStore.saveMappings("uid-alice", mapOf(k1 to "valid-conv-1", k2 to "valid-msg-2"))
+        assertTrue(mapStore.backupFileForUid("uid-alice").exists())
+
+        val reloadedMap = AtomicFileMigrationIdMapStore(storageDir)
+        assertEquals(
+            DurableReadResult.Valid(mapOf(k1 to "valid-conv-1", k2 to "valid-msg-2")),
+            reloadedMap.readMappingsDetailed("uid-alice")
+        )
+    }
+
+    @Test
+    fun `R3 corrupt primary journal or ID map recovers safely from valid backup`() {
+        val s1 = CloudReconciliationScope.DeleteConversation("conv-backup-ok")
+        val s2 = CloudReconciliationScope.DeleteAllCloudData
+
+        val corruptionPayloads = listOf(
+            "garbage_truncated" to "NOT_A_HEADER\n@@@broken\u0000",
+            "header_only" to "${AtomicFilePendingReconciliationStore.HEADER_V1}\n",
+            "partial_malformed_line" to "${AtomicFilePendingReconciliationStore.HEADER_V1}\n${s2.serialize()}\nv1|del_conv|extra|bad\n"
+        )
+
+        for ((caseName, corruptPayload) in corruptionPayloads) {
+            val dir = File(tempFolder.root, "read_safety_r3_$caseName")
+            val store = AtomicFilePendingReconciliationStore(dir)
+            store.saveScopes("uid-alice", listOf(s1))
+            store.saveScopes("uid-alice", listOf(s1, s2))
+
+            val primary = store.fileForUid("uid-alice")
+            val backup = store.backupFileForUid("uid-alice")
+            val backupBytesBefore = backup.readBytes()
+            primary.writeText(corruptPayload, StandardCharsets.UTF_8)
+
+            val freshStore = AtomicFilePendingReconciliationStore(dir)
+            val result = freshStore.readScopesDetailed("uid-alice")
+            assertEquals("Case $caseName must recover from .bak", DurableReadResult.RecoveredFromBackup(listOf(s1)), result)
+            assertTrue("Backup file must remain intact after recovery ($caseName)", backup.exists())
+            assertArrayEquals(backupBytesBefore, backup.readBytes())
+            assertArrayEquals(
+                "Recovered backup bytes should be promoted back to primary ($caseName)",
+                backupBytesBefore,
+                primary.readBytes()
+            )
+            assertEquals(
+                "Subsequent read after promotion should be Valid ($caseName)",
+                DurableReadResult.Valid(listOf(s1)),
+                freshStore.readScopesDetailed("uid-alice")
+            )
+        }
+
+        // Also verify AtomicFileMigrationIdMapStore recovers from valid .bak when primary is corrupt
+        val mapDir = File(tempFolder.root, "read_safety_r3_map")
+        val mapStore = AtomicFileMigrationIdMapStore(mapDir)
+        val k1 = StableMigrationIdResolver.opaqueKey(MigrationEntityKind.CONVERSATION, "bad/conv")
+        val k2 = StableMigrationIdResolver.opaqueKey(MigrationEntityKind.MESSAGE, "bad/msg")
+        mapStore.saveMappings("uid-alice", mapOf(k1 to "mapped-conv-1"))
+        mapStore.saveMappings("uid-alice", mapOf(k1 to "mapped-conv-1", k2 to "mapped-msg-2"))
+        mapStore.fileForUid("uid-alice").writeText("CORRUPT_MAP\nbad", StandardCharsets.UTF_8)
+
+        val freshMapStore = AtomicFileMigrationIdMapStore(mapDir)
+        assertEquals(
+            DurableReadResult.RecoveredFromBackup(mapOf(k1 to "mapped-conv-1")),
+            freshMapStore.readMappingsDetailed("uid-alice")
+        )
+        assertEquals(
+            DurableReadResult.Valid(mapOf(k1 to "mapped-conv-1")),
+            freshMapStore.readMappingsDetailed("uid-alice")
+        )
+    }
+
+    @Test
+    fun `R4 absent primary file recovers safely from valid backup`() {
+        val dir = File(tempFolder.root, "read_safety_r4_absent_primary")
+        val journalStore = AtomicFilePendingReconciliationStore(dir)
+        val s1 = CloudReconciliationScope.LocalToCloudMigration
+        val s2 = CloudReconciliationScope.DeleteMemoryFact("fact-7")
+        journalStore.saveScopes("uid-alice", listOf(s1))
+        journalStore.saveScopes("uid-alice", listOf(s1, s2))
+
+        val primary = journalStore.fileForUid("uid-alice")
+        val backup = journalStore.backupFileForUid("uid-alice")
+        val backupBytes = backup.readBytes()
+        assertTrue(primary.delete())
+        assertFalse(primary.exists())
+
+        val freshJournal = AtomicFilePendingReconciliationStore(dir)
+        assertEquals(
+            DurableReadResult.RecoveredFromBackup(listOf(s1)),
+            freshJournal.readScopesDetailed("uid-alice")
+        )
+        assertTrue("Primary file should be restored from backup", primary.exists())
+        assertArrayEquals(backupBytes, primary.readBytes())
+        assertTrue(backup.exists())
+        assertEquals(DurableReadResult.Valid(listOf(s1)), freshJournal.readScopesDetailed("uid-alice"))
+
+        // Same guarantee for migration ID map store
+        val mapStore = AtomicFileMigrationIdMapStore(dir)
+        val k1 = StableMigrationIdResolver.opaqueKey(MigrationEntityKind.MEMORY_FACT, "fact:bad")
+        val k2 = StableMigrationIdResolver.opaqueKey(MigrationEntityKind.MEMORY_FACT, "fact:bad2")
+        mapStore.saveMappings("uid-alice", mapOf(k1 to "mapped-fact-1"))
+        mapStore.saveMappings("uid-alice", mapOf(k1 to "mapped-fact-1", k2 to "mapped-fact-2"))
+        assertTrue(mapStore.fileForUid("uid-alice").delete())
+
+        val freshMap = AtomicFileMigrationIdMapStore(dir)
+        assertEquals(
+            DurableReadResult.RecoveredFromBackup(mapOf(k1 to "mapped-fact-1")),
+            freshMap.readMappingsDetailed("uid-alice")
+        )
+        assertTrue(mapStore.fileForUid("uid-alice").exists())
+    }
+
+    @Test
+    fun `R5 all copies corrupt throws explicit error preserves all files and blocks writes and SYNCED`() {
+        val dir = File(tempFolder.root, "read_safety_r5_all_corrupt")
+        val store = AtomicFilePendingReconciliationStore(dir)
+        val s1 = CloudReconciliationScope.DeleteConversation("conv-1")
+        val s2 = CloudReconciliationScope.DeleteConversation("conv-2")
+        store.saveScopes("uid-alice", listOf(s1))
+        store.saveScopes("uid-alice", listOf(s1, s2))
+
+        val primary = store.fileForUid("uid-alice")
+        val backup = store.backupFileForUid("uid-alice")
+        val tmp = store.tempFileForUid("uid-alice")
+        val primaryBytes = "BAD_PRIMARY\n123".toByteArray(StandardCharsets.UTF_8)
+        val backupBytes = "BAD_BACKUP\n456".toByteArray(StandardCharsets.UTF_8)
+        val tmpBytes = "BAD_TMP\n789".toByteArray(StandardCharsets.UTF_8)
+        primary.writeBytes(primaryBytes)
+        backup.writeBytes(backupBytes)
+        tmp.writeBytes(tmpBytes)
+
+        var storeError: SyncPersistenceCorruptException? = null
+        try {
+            store.loadScopes("uid-alice")
+        } catch (e: SyncPersistenceCorruptException) {
+            storeError = e
+        }
+        assertNotNull("All corrupt copies must throw SyncPersistenceCorruptException", storeError)
+        assertEquals(SyncPersistenceErrorKind.CORRUPT_DATA, storeError!!.kind)
+
+        val tracker = CloudSyncStateTracker(initialSessionId = "uid-alice")
+        val journal = PendingReconciliationJournal(tracker, store)
+        var restoreError: SyncPersistenceCorruptException? = null
+        try {
+            journal.restoreForSession("uid-alice")
+        } catch (e: SyncPersistenceCorruptException) {
+            restoreError = e
+        }
+        assertNotNull(restoreError)
+        assertTrue(journal.isJournalUnreadable("uid-alice"))
+        assertTrue(tracker.hasJournalPersistenceError)
+        assertEquals(CloudSyncStatus.ERROR, tracker.status.value)
+
+        // Authoritative server snapshot MUST NOT clear journal persistence error into SYNCED
+        tracker.onSnapshotMetadata(hasPendingWrites = false, isFromCache = false)
+        assertEquals(CloudSyncStatus.ERROR, tracker.status.value)
+
+        // New preventive write must be blocked without touching Firebase or overwriting disk
+        var writeBlocked = false
+        try {
+            journal.beginPreventiveWrite("uid-alice", CloudReconciliationScope.DeleteAllCloudData)
+        } catch (_: SyncPersistenceCorruptException) {
+            writeBlocked = true
+        }
+        assertTrue(writeBlocked)
+        assertEquals(0, tracker.pendingWriteCount)
+        assertEquals(0, journal.inFlightCount)
+
+        // syncAfterReconciled must refuse to clear or overwrite corrupt files
+        var syncBlocked = false
+        try {
+            journal.syncAfterReconciled("uid-alice")
+        } catch (_: SyncPersistenceReadException) {
+            syncBlocked = true
+        }
+        assertTrue(syncBlocked)
+
+        // All 3 files remain byte-for-byte identical on disk
+        assertArrayEquals(primaryBytes, primary.readBytes())
+        assertArrayEquals(backupBytes, backup.readBytes())
+        assertArrayEquals(tmpBytes, tmp.readBytes())
+
+        // Partial-line corruption with no backup rejects the entire file (no silent line drop)
+        val partialDir = File(tempFolder.root, "read_safety_r5_partial")
+        val partialStore = AtomicFilePendingReconciliationStore(partialDir)
+        partialDir.mkdirs()
+        val partialFile = partialStore.fileForUid("uid-alice")
+        val partialPayload = "${AtomicFilePendingReconciliationStore.HEADER_V1}\n${s1.serialize()}\nv1|unknown_type|broken\n"
+            .toByteArray(StandardCharsets.UTF_8)
+        partialFile.writeBytes(partialPayload)
+        var partialFailed = false
+        try {
+            partialStore.loadScopes("uid-alice")
+        } catch (e: SyncPersistenceCorruptException) {
+            partialFailed = e.kind == SyncPersistenceErrorKind.CORRUPT_DATA
+        }
+        assertTrue("Partial-line corruption must throw instead of dropping invalid lines", partialFailed)
+        assertArrayEquals(partialPayload, partialFile.readBytes())
+    }
+
+    @Test
+    fun `R6 IOException during read leaves existing disk data intact and recovers when IO resumes`() {
+        // (a) Non-regular file at primary path (directory) deterministically triggers IO_ERROR even under root
+        val dirCase = File(tempFolder.root, "read_safety_r6_dir_collision")
+        val dirStore = AtomicFilePendingReconciliationStore(dirCase)
+        val primaryAsDir = dirStore.fileForUid("uid-alice")
+        assertTrue(primaryAsDir.mkdirs())
+        val sentinelChild = File(primaryAsDir, "keep.txt").apply { writeText("keep", StandardCharsets.UTF_8) }
+
+        var dirError: SyncPersistenceReadException? = null
+        try {
+            dirStore.loadScopes("uid-alice")
+        } catch (e: SyncPersistenceReadException) {
+            dirError = e
+        }
+        assertNotNull(dirError)
+        assertEquals(SyncPersistenceErrorKind.IO_ERROR, dirError!!.kind)
+        assertTrue(primaryAsDir.isDirectory)
+        assertEquals("keep", sentinelChild.readText(StandardCharsets.UTF_8))
+
+        // (b) Transient IOException on read preserves real persisted journal bytes and recovers cleanly
+        val realDir = File(tempFolder.root, "read_safety_r6_transient_eio")
+        val realStore = AtomicFilePendingReconciliationStore(realDir)
+        val pendingScope = CloudReconciliationScope.DeleteConversation("conv-keep-safe")
+        realStore.saveScopes("uid-alice", listOf(pendingScope))
+        val realFile = realStore.fileForUid("uid-alice")
+        val originalBytes = realFile.readBytes()
+
+        var failReads = true
+        val flakyStore = object : PendingReconciliationStore {
+            override fun loadScopes(uid: String): List<CloudReconciliationScope> {
+                if (failReads) throw IOException("simulated EIO")
+                return realStore.loadScopes(uid)
+            }
+            override fun saveScopes(uid: String, scopes: List<CloudReconciliationScope>) =
+                realStore.saveScopes(uid, scopes)
+            override fun clear(uid: String) = realStore.clear(uid)
+        }
+
+        val tracker = CloudSyncStateTracker(initialSessionId = "uid-alice")
+        val journal = PendingReconciliationJournal(tracker, flakyStore)
+
+        var restoreThrew = false
+        try {
+            journal.restoreForSession("uid-alice")
+        } catch (_: IOException) {
+            restoreThrew = true
+        }
+        assertTrue(restoreThrew)
+        assertTrue(journal.isJournalUnreadable("uid-alice"))
+        assertTrue(tracker.hasJournalPersistenceError)
+        tracker.onSnapshotMetadata(hasPendingWrites = false, isFromCache = false)
+        assertEquals(CloudSyncStatus.ERROR, tracker.status.value)
+
+        var writeThrew = false
+        try {
+            journal.beginPreventiveWrite("uid-alice", CloudReconciliationScope.DeleteMemoryFact("f1"))
+        } catch (_: IOException) {
+            writeThrew = true
+        }
+        assertTrue(writeThrew)
+
+        var clearThrew = false
+        try {
+            journal.syncAfterReconciled("uid-alice")
+        } catch (_: SyncPersistenceReadException) {
+            clearThrew = true
+        }
+        assertTrue(clearThrew)
+        assertArrayEquals(originalBytes, realFile.readBytes())
+
+        // Once the transient I/O error resolves, ensureRestoredForSession retries and recovers the scope
+        failReads = false
+        journal.ensureRestoredForSession("uid-alice")
+        assertFalse(journal.isJournalUnreadable("uid-alice"))
+        assertFalse(tracker.hasJournalPersistenceError)
+        assertEquals(
+            listOf(pendingScope),
+            tracker.pendingReconciliationRequirements.map { it.scope }
+        )
+        assertEquals(CloudSyncStatus.SYNCING, tracker.status.value)
+        assertArrayEquals(originalBytes, realFile.readBytes())
+    }
+
+    @Test
+    fun `R7 interrupted write scenarios recover safely and never promote uncommitted tmp alone`() {
+        val s1 = CloudReconciliationScope.DeleteConversation("conv-stable")
+        val s2 = CloudReconciliationScope.SaveMessage("conv-stable", "msg-new", 555L)
+
+        // (a) Primary valid + .bak valid + truncated .tmp -> returns Valid and cleans orphan .tmp AFTER verification
+        val dirA = File(tempFolder.root, "read_safety_r7_a")
+        val storeA = AtomicFilePendingReconciliationStore(dirA)
+        storeA.saveScopes("uid-alice", listOf(s1))
+        storeA.saveScopes("uid-alice", listOf(s1, s2))
+        val tmpA = storeA.tempFileForUid("uid-alice")
+        tmpA.writeText("${AtomicFilePendingReconciliationStore.HEADER_V1}\nv1|save_msg|trunc", StandardCharsets.UTF_8)
+
+        assertEquals(DurableReadResult.Valid(listOf(s1, s2)), storeA.readScopesDetailed("uid-alice"))
+        assertFalse("Orphan .tmp should be cleaned only after primary passes validation", tmpA.exists())
+        assertTrue(storeA.backupFileForUid("uid-alice").exists())
+
+        // (b) Primary truncated mid-swap + valid .bak + truncated .tmp -> recovers from .bak, promotes, cleans .tmp
+        val dirB = File(tempFolder.root, "read_safety_r7_b")
+        val storeB = AtomicFilePendingReconciliationStore(dirB)
+        storeB.saveScopes("uid-alice", listOf(s1))
+        storeB.saveScopes("uid-alice", listOf(s1, s2))
+        storeB.fileForUid("uid-alice").writeBytes(ByteArray(0)) // 0-byte truncated primary
+        val tmpB = storeB.tempFileForUid("uid-alice")
+        tmpB.writeText("HALF_WRITTEN_TMP", StandardCharsets.UTF_8)
+
+        assertEquals(DurableReadResult.RecoveredFromBackup(listOf(s1)), storeB.readScopesDetailed("uid-alice"))
+        assertFalse(tmpB.exists())
+        assertEquals(DurableReadResult.Valid(listOf(s1)), storeB.readScopesDetailed("uid-alice"))
+
+        // (c) First write interrupted before rename: ONLY .tmp exists (even with valid-looking line)
+        // Must NOT blindly promote uncommitted .tmp and must NOT treat journal as legitimately empty.
+        val dirC = File(tempFolder.root, "read_safety_r7_c")
+        dirC.mkdirs()
+        val storeC = AtomicFilePendingReconciliationStore(dirC)
+        val tmpC = storeC.tempFileForUid("uid-alice")
+        val tmpCBytes = "${AtomicFilePendingReconciliationStore.HEADER_V1}\n${s1.serialize()}\n"
+            .toByteArray(StandardCharsets.UTF_8)
+        tmpC.writeBytes(tmpCBytes)
+        assertFalse(storeC.fileForUid("uid-alice").exists())
+        assertFalse(storeC.backupFileForUid("uid-alice").exists())
+
+        var onlyTmpError: SyncPersistenceCorruptException? = null
+        try {
+            storeC.readScopesDetailed("uid-alice")
+        } catch (e: SyncPersistenceCorruptException) {
+            onlyTmpError = e
+        }
+        assertNotNull("Uncommitted .tmp alone must throw SyncPersistenceCorruptException", onlyTmpError)
+        assertTrue("Uncommitted .tmp must remain preserved on disk", tmpC.exists())
+        assertArrayEquals(tmpCBytes, tmpC.readBytes())
+    }
+
+    @Test
+    fun `R8 legacy SharedPreferences migration stays compatible and preserves legacy data on corruption`() {
+        val sPrimary = CloudReconciliationScope.DeleteConversation("conv-primary")
+        val sLegacy = CloudReconciliationScope.DeleteMemoryFact("fact-legacy")
+
+        // (a) Normal merge clears legacy only AFTER durable primary save succeeds
+        val dirOk = File(tempFolder.root, "read_safety_r8_ok")
+        val primaryOk = AtomicFilePendingReconciliationStore(dirOk)
+        primaryOk.saveScopes("uid-alice", listOf(sPrimary))
+        var legacyClearedCount = 0
+        val legacyMap = mutableMapOf("uid-alice" to listOf(sLegacy))
+        val migratingOk = MigratingPendingReconciliationStore(
+            primary = primaryOk,
+            loadLegacyScopes = { uid -> legacyMap[uid].orEmpty() },
+            clearLegacyScopes = { uid ->
+                // Assert merged payload is already durable on disk BEFORE legacy clear runs
+                assertEquals(listOf(sPrimary, sLegacy), AtomicFilePendingReconciliationStore(dirOk).loadScopes(uid))
+                legacyMap.remove(uid)
+                legacyClearedCount += 1
+            }
+        )
+        assertEquals(listOf(sPrimary, sLegacy), migratingOk.loadScopes("uid-alice"))
+        assertEquals(1, legacyClearedCount)
+        assertFalse(legacyMap.containsKey("uid-alice"))
+
+        // (b) Corrupt primary journal propagates exception and does NOT clear or read-away legacy data
+        val dirCorrupt = File(tempFolder.root, "read_safety_r8_corrupt_primary")
+        dirCorrupt.mkdirs()
+        val primaryCorrupt = AtomicFilePendingReconciliationStore(dirCorrupt)
+        val corruptBytes = "CORRUPT_HEADER\nbad".toByteArray(StandardCharsets.UTF_8)
+        primaryCorrupt.fileForUid("uid-alice").writeBytes(corruptBytes)
+        var legacyClearedOnCorrupt = false
+        val migratingCorrupt = MigratingPendingReconciliationStore(
+            primary = primaryCorrupt,
+            loadLegacyScopes = { listOf(sLegacy) },
+            clearLegacyScopes = { legacyClearedOnCorrupt = true }
+        )
+        var threwCorrupt = false
+        try {
+            migratingCorrupt.loadScopes("uid-alice")
+        } catch (_: SyncPersistenceCorruptException) {
+            threwCorrupt = true
+        }
+        assertTrue(threwCorrupt)
+        assertFalse("Legacy SharedPreferences must NOT be deleted when primary is corrupt", legacyClearedOnCorrupt)
+        assertArrayEquals(corruptBytes, primaryCorrupt.fileForUid("uid-alice").readBytes())
+
+        // (c) Malformed legacy SharedPreferences payload propagates exception without clearing legacy or overwriting primary
+        val dirBadLegacy = File(tempFolder.root, "read_safety_r8_corrupt_legacy")
+        val primaryGood = AtomicFilePendingReconciliationStore(dirBadLegacy)
+        primaryGood.saveScopes("uid-alice", listOf(sPrimary))
+        val primaryBefore = primaryGood.fileForUid("uid-alice").readBytes()
+        var legacyClearedOnBadLegacy = false
+        val migratingBadLegacy = MigratingPendingReconciliationStore(
+            primary = primaryGood,
+            loadLegacyScopes = { throw SyncPersistenceCorruptException("Malformed legacy SharedPreferences entry") },
+            clearLegacyScopes = { legacyClearedOnBadLegacy = true }
+        )
+        var threwBadLegacy = false
+        try {
+            migratingBadLegacy.loadScopes("uid-alice")
+        } catch (_: SyncPersistenceCorruptException) {
+            threwBadLegacy = true
+        }
+        assertTrue(threwBadLegacy)
+        assertFalse(legacyClearedOnBadLegacy)
+        assertArrayEquals(primaryBefore, primaryGood.fileForUid("uid-alice").readBytes())
+    }
+
+    @Test
+    fun `R9 user isolation prevents one corrupt journal from affecting another user`() {
+        val dir = File(tempFolder.root, "read_safety_r9_isolation")
+        val store = AtomicFilePendingReconciliationStore(dir)
+        val aliceScope = CloudReconciliationScope.DeleteConversation("alice-conv")
+        val bobScope = CloudReconciliationScope.DeleteConversation("bob-conv")
+
+        store.saveScopes("uid-alice", listOf(aliceScope))
+        store.saveScopes("uid-alice", listOf(aliceScope, CloudReconciliationScope.DeleteAllCloudData))
+        store.saveScopes("uid-bob", listOf(bobScope))
+
+        // Corrupt BOTH primary and backup for Alice only
+        val alicePrimary = store.fileForUid("uid-alice")
+        val aliceBackup = store.backupFileForUid("uid-alice")
+        val aliceCorruptBytes = "ALICE_CORRUPT".toByteArray(StandardCharsets.UTF_8)
+        alicePrimary.writeBytes(aliceCorruptBytes)
+        aliceBackup.writeBytes(aliceCorruptBytes)
+
+        val tracker = CloudSyncStateTracker(initialSessionId = "uid-alice")
+        val journal = PendingReconciliationJournal(tracker, store)
+
+        var aliceFailed = false
+        try {
+            journal.restoreForSession("uid-alice")
+        } catch (_: SyncPersistenceCorruptException) {
+            aliceFailed = true
+        }
+        assertTrue(aliceFailed)
+        assertTrue(journal.isJournalUnreadable("uid-alice"))
+        assertTrue(tracker.hasJournalPersistenceError)
+        assertEquals(CloudSyncStatus.ERROR, tracker.status.value)
+
+        // Switching to Bob clears Alice's session error; Bob reads, writes, completes, and reaches SYNCED
+        assertEquals(DurableReadResult.Valid(listOf(bobScope)), store.readScopesDetailed("uid-bob"))
+        tracker.switchSession("uid-bob")
+        assertFalse(tracker.hasJournalPersistenceError)
+        journal.restoreForSession("uid-bob")
+        assertFalse(journal.isJournalUnreadable("uid-bob"))
+        assertEquals(listOf(bobScope), tracker.pendingReconciliationRequirements.map { it.scope })
+
+        val bobNewScope = CloudReconciliationScope.DeleteMemoryFact("bob-fact")
+        val bobTok = journal.beginPreventiveWrite("uid-bob", bobNewScope)
+        journal.completeSuccess(bobTok, isSessionActive = true)
+        tracker.pendingReconciliationRequirements.forEach { tracker.markReconciled(it.id, "uid-bob") }
+        journal.syncAfterReconciled("uid-bob")
+        tracker.onSnapshotMetadata(hasPendingWrites = false, isFromCache = false)
+        assertEquals(CloudSyncStatus.SYNCED, tracker.status.value)
+        assertEquals(DurableReadResult.Absent, store.readScopesDetailed("uid-bob"))
+
+        // Alice's corrupt files were NEVER touched or deleted by Bob's session
+        assertArrayEquals(aliceCorruptBytes, alicePrimary.readBytes())
+        assertArrayEquals(aliceCorruptBytes, aliceBackup.readBytes())
+        assertTrue(journal.isJournalUnreadable("uid-alice"))
+    }
+
+    @Test
+    fun `R10 corrupt or unreadable migration ID map never allocates a replacement UUID`() = runTest {
+        val dir = File(tempFolder.root, "read_safety_r10_corrupt_map")
+        val mapStore = AtomicFileMigrationIdMapStore(dir)
+        val initialResolver = StableMigrationIdResolver(
+            uid = "uid-alice",
+            store = mapStore,
+            idGenerator = { "mapped-orig-1" }
+        )
+        assertEquals("mapped-orig-1", initialResolver.resolveOrAllocate(MigrationEntityKind.CONVERSATION, "bad/conv:1"))
+
+        val mapFile = mapStore.fileForUid("uid-alice")
+        val corruptBytes = "${AtomicFileMigrationIdMapStore.HEADER_V1}\nconv|not_a_sha|invalid/id\n"
+            .toByteArray(StandardCharsets.UTF_8)
+        mapFile.writeBytes(corruptBytes)
+        mapStore.backupFileForUid("uid-alice").delete()
+
+        var generatedCount = 0
+        val corruptResolver = StableMigrationIdResolver(
+            uid = "uid-alice",
+            store = mapStore,
+            idGenerator = {
+                generatedCount += 1
+                "unexpected-new-uuid-$generatedCount"
+            }
+        )
+
+        fun assertThrowsCorrupt(block: () -> Unit) {
+            var caught: SyncPersistenceCorruptException? = null
+            try {
+                block()
+            } catch (e: SyncPersistenceCorruptException) {
+                caught = e
+            }
+            assertNotNull("Expected SyncPersistenceCorruptException", caught)
+        }
+
+        assertThrowsCorrupt { corruptResolver.ensureLoaded() }
+        assertThrowsCorrupt { corruptResolver.lookupExisting(MigrationEntityKind.CONVERSATION, "bad/conv:1") }
+        assertThrowsCorrupt { corruptResolver.lookupOrOriginal(MigrationEntityKind.CONVERSATION, "bad/conv:1") }
+        assertThrowsCorrupt { corruptResolver.resolveOrAllocate(MigrationEntityKind.CONVERSATION, "bad/conv:1") }
+        assertThrowsCorrupt { corruptResolver.prepareMappings(listOf("bad/conv:1"), listOf("bad/msg:1"), emptyList()) }
+
+        assertEquals("idGenerator MUST NEVER be called when map is corrupt", 0, generatedCount)
+        assertTrue(corruptResolver.isCorruptOrUnreadable)
+        assertNotNull(corruptResolver.lastReadError)
+        assertArrayEquals("Corrupt map file must stay byte-for-byte intact", corruptBytes, mapFile.readBytes())
+
+        var clearBlocked = false
+        try {
+            corruptResolver.clear()
+        } catch (_: SyncPersistenceReadException) {
+            clearBlocked = true
+        }
+        assertTrue("clear() must refuse to delete a corrupt/unreadable map", clearBlocked)
+        assertArrayEquals(corruptBytes, mapFile.readBytes())
+
+        // Reconciler keeps migration pending and never clears Room when map is corrupt
+        var roomCleared = false
+        val tracker = CloudSyncStateTracker(initialSessionId = "uid-alice")
+        val req = requireNotNull(
+            tracker.registerRestoredReconciliation(
+                CloudReconciliationScope.LocalToCloudMigration,
+                "uid-alice"
+            )
+        )
+        val outcome = CloudOperationReconciler.verifyAndApplyToTracker(tracker, req, { true }) {
+            try {
+                corruptResolver.ensureLoaded()
+                roomCleared = true
+                ReconciliationOutcome.Reconciled
+            } catch (e: IOException) {
+                ReconciliationOutcome.Failed(error = e, isPermissionError = false)
+            }
+        }
+        assertTrue(outcome is ReconciliationOutcome.Failed)
+        assertFalse(roomCleared)
+        assertTrue(tracker.hasPendingReconciliations.value)
+        assertEquals(0, generatedCount)
+
+        // Transient IOException on MigrationIdMapStore also never invokes idGenerator and recovers cleanly
+        val transientDir = File(tempFolder.root, "read_safety_r10_transient_map")
+        val realMapStore = AtomicFileMigrationIdMapStore(transientDir)
+        StableMigrationIdResolver("uid-alice", realMapStore, idGenerator = { "mapped-orig-1" })
+            .resolveOrAllocate(MigrationEntityKind.CONVERSATION, "bad/conv:1")
+        var failMapRead = true
+        val flakyMapStore = object : MigrationIdMapStore {
+            override fun loadMappings(uid: String): Map<String, String> {
+                if (failMapRead) throw IOException("simulated map EIO")
+                return realMapStore.loadMappings(uid)
+            }
+            override fun saveMappings(uid: String, mappings: Map<String, String>) =
+                realMapStore.saveMappings(uid, mappings)
+            override fun clear(uid: String) = realMapStore.clear(uid)
+        }
+        var transientGenCount = 0
+        val transientResolver = StableMigrationIdResolver(
+            uid = "uid-alice",
+            store = flakyMapStore,
+            idGenerator = {
+                transientGenCount += 1
+                "should-not-allocate-$transientGenCount"
+            }
+        )
+        var threwIo = false
+        try {
+            transientResolver.resolveOrAllocate(MigrationEntityKind.CONVERSATION, "bad/conv:1")
+        } catch (_: IOException) {
+            threwIo = true
+        }
+        assertTrue(threwIo)
+        assertEquals(0, transientGenCount)
+        assertTrue(transientResolver.isCorruptOrUnreadable)
+
+        failMapRead = false
+        assertEquals("mapped-orig-1", transientResolver.resolveOrAllocate(MigrationEntityKind.CONVERSATION, "bad/conv:1"))
+        assertEquals(0, transientGenCount)
+        assertFalse(transientResolver.isCorruptOrUnreadable)
+
+        // Conflicting duplicate keys inside a single mapping file must be rejected as corrupt
+        val dupDir = File(tempFolder.root, "read_safety_r10_dup_key")
+        dupDir.mkdirs()
+        val dupStore = AtomicFileMigrationIdMapStore(dupDir)
+        val key = StableMigrationIdResolver.opaqueKey(MigrationEntityKind.CONVERSATION, "bad/conv:dup")
+        val dupPayload = "${AtomicFileMigrationIdMapStore.HEADER_V1}\n$key|valid-id-1\n$key|valid-id-2\n"
+            .toByteArray(StandardCharsets.UTF_8)
+        dupStore.fileForUid("uid-alice").writeBytes(dupPayload)
+        var dupRejected = false
+        try {
+            dupStore.loadMappings("uid-alice")
+        } catch (_: SyncPersistenceCorruptException) {
+            dupRejected = true
+        }
+        assertTrue("Conflicting duplicate keys must be rejected as corrupt", dupRejected)
+        assertArrayEquals(dupPayload, dupStore.fileForUid("uid-alice").readBytes())
     }
 }
