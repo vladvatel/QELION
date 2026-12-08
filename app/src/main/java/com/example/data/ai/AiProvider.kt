@@ -384,6 +384,7 @@ object StreamCascadeExecutor {
                 var emittedAnyText = false
                 var attemptFailure: Throwable? = null
 
+                val attemptChannel = Channel<AiStreamChunk>(capacity = Channel.RENDEZVOUS)
                 val attemptJob = launch {
                     try {
                         StreamTimeoutHelper.collectWithInactivityTimeout(
@@ -392,37 +393,16 @@ object StreamCascadeExecutor {
                             chunkInactivityTimeoutMs = chunkInactivityTimeoutMs,
                             countsAsPrimaryItem = { chunk -> !chunk.text.isNullOrEmpty() }
                         ) { chunk ->
-                            val previousGrounding = mergedGrounding
-                            mergedGrounding = GroundingMetadataMerger.merge(mergedGrounding, chunk.grounding)
-                            val deltaText = chunk.text
-                            if (!deltaText.isNullOrEmpty()) {
-                                if (!emittedAnyText) {
-                                    val claimedBeforeDeadline = synchronized(deadlineLock) {
-                                        if (totalTimedOut.get()) {
-                                            false
-                                        } else {
-                                            firstTextReceived.set(true)
-                                            true
-                                        }
-                                    }
-                                    if (!claimedBeforeDeadline) {
-                                        throw CancellationException(
-                                            "Total first-chunk timeout of ${totalFirstChunkTimeoutMs}ms exceeded"
-                                        )
-                                    }
-                                    emittedAnyText = true
-                                    deadlineJob?.cancel()
-                                }
-                                accumulated.append(deltaText)
-                                onDelta(accumulated.toString(), mergedGrounding)
-                            } else if (emittedAnyText && mergedGrounding != previousGrounding) {
-                                // Emit trailing grounding metadata updates without altering text.
-                                onDelta(accumulated.toString(), mergedGrounding)
-                            }
+                            attemptChannel.send(chunk)
                         }
+                        attemptChannel.close()
                     } catch (t: Throwable) {
-                        attemptFailure = t
+                        attemptChannel.close(t)
                     }
+                }
+                // Guarantee channel closure even if attemptJob is cancelled before entering its try block.
+                attemptJob.invokeOnCompletion { cause ->
+                    attemptChannel.close(cause)
                 }
                 activeAttemptJob.set(attemptJob)
                 if (totalTimedOut.get() && !firstTextReceived.get()) {
@@ -430,8 +410,49 @@ object StreamCascadeExecutor {
                         CancellationException("Total first-chunk timeout of ${totalFirstChunkTimeoutMs}ms exceeded")
                     )
                 }
+                try {
+                    while (true) {
+                        val received = attemptChannel.receiveCatching()
+                        if (received.isClosed) {
+                            attemptFailure = received.exceptionOrNull()
+                            break
+                        }
+                        val chunk = received.getOrThrow()
+                        val previousGrounding = mergedGrounding
+                        mergedGrounding = GroundingMetadataMerger.merge(mergedGrounding, chunk.grounding)
+                        val deltaText = chunk.text
+                        if (!deltaText.isNullOrEmpty()) {
+                            if (!emittedAnyText) {
+                                val claimedBeforeDeadline = synchronized(deadlineLock) {
+                                    if (totalTimedOut.get()) {
+                                        false
+                                    } else {
+                                        firstTextReceived.set(true)
+                                        true
+                                    }
+                                }
+                                if (!claimedBeforeDeadline) {
+                                    attemptFailure = CancellationException(
+                                        "Total first-chunk timeout of ${totalFirstChunkTimeoutMs}ms exceeded"
+                                    )
+                                    break
+                                }
+                                emittedAnyText = true
+                                deadlineJob?.cancel()
+                            }
+                            accumulated.append(deltaText)
+                            onDelta(accumulated.toString(), mergedGrounding)
+                        } else if (emittedAnyText && mergedGrounding != previousGrounding) {
+                            // Emit trailing grounding metadata updates without altering text.
+                            onDelta(accumulated.toString(), mergedGrounding)
+                        }
+                    }
+                } finally {
+                    activeAttemptJob.set(null)
+                    attemptJob.cancel()
+                    attemptChannel.close()
+                }
                 attemptJob.join()
-                activeAttemptJob.set(null)
 
                 // Re-throw parent cancellation (e.g. user pressed Stop).
                 currentCoroutineContext().ensureActive()

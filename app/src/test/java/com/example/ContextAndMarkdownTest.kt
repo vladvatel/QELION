@@ -1,6 +1,9 @@
 package com.example
 
 import androidx.compose.ui.text.LinkAnnotation
+import com.example.data.ai.AiStreamChunk
+import com.example.data.ai.AiStreamEvent
+import com.example.data.ai.CascadeChunkCandidate
 import com.example.data.ai.CascadeStreamCandidate
 import com.example.data.ai.FirebaseGeminiAiProvider
 import com.example.data.ai.StreamCascadeExecutor
@@ -13,6 +16,8 @@ import com.example.domain.model.Conversation
 import com.example.domain.model.DocumentFormat
 import com.example.domain.model.MemoryFact
 import com.example.domain.model.MessageRole
+import com.example.domain.model.WebGroundingInfo
+import com.example.domain.model.WebGroundingSource
 import com.example.ui.components.IncrementalMarkdownState
 import com.example.ui.components.MarkdownBlock
 import com.example.ui.components.MarkdownParser
@@ -20,6 +25,7 @@ import com.example.ui.components.TableAlignment
 import com.example.ui.components.parseInlineMarkdown
 import com.google.firebase.ai.type.ThinkingLevel
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -266,6 +272,59 @@ class ContextAndMarkdownTest {
         assertEquals(listOf("gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash-lite"), selected)
         assertEquals("gemini-3.5-flash-lite", result.modelUsed)
         assertEquals("Rulez modelul Gemini 3.5 Flash-Lite prin API.", result.fullText)
+    }
+
+    @Test
+    fun `stream cascade emits deltas inside flow builder without violating FlowCollector invariant`() = runTest {
+        val grounding = WebGroundingInfo(
+            sources = listOf(WebGroundingSource(title = "Example", uri = "https://example.com")),
+            webSearchQueries = listOf("qelion")
+        )
+        val events = flow {
+            val result = StreamCascadeExecutor.executeChunks(
+                candidates = listOf(
+                    CascadeChunkCandidate(
+                        modelId = "primary",
+                        firstChunkTimeoutMs = 5_000L,
+                        stream = { flow { throw IllegalStateException("503 overloaded") } }
+                    ),
+                    CascadeChunkCandidate(
+                        modelId = "fallback",
+                        firstChunkTimeoutMs = 5_000L,
+                        stream = {
+                            flow {
+                                emit(AiStreamChunk(text = "Salut, "))
+                                emit(AiStreamChunk(text = "QELION!"))
+                                emit(AiStreamChunk(text = null, grounding = grounding))
+                            }
+                        }
+                    )
+                ),
+                chunkInactivityTimeoutMs = 5_000L,
+                totalFirstChunkTimeoutMs = 15_000L,
+                isCascadableFailure = { true },
+                onDelta = { accumulated, info ->
+                    emit(AiStreamEvent.Delta(accumulatedText = accumulated, grounding = info))
+                }
+            )
+            emit(
+                AiStreamEvent.Completed(
+                    fullText = result.fullText,
+                    modelUsed = result.modelUsed,
+                    grounding = result.grounding
+                )
+            )
+        }.toList()
+
+        assertEquals(
+            listOf(
+                AiStreamEvent.Delta("Salut, ", null),
+                AiStreamEvent.Delta("Salut, QELION!", null),
+                AiStreamEvent.Delta("Salut, QELION!", grounding),
+                AiStreamEvent.Completed("Salut, QELION!", "fallback", grounding)
+            ),
+            events
+        )
     }
 
     @Test

@@ -105,12 +105,18 @@ FIRESTORE_EMULATOR_HOST=127.0.0.1:8085 npm test
 
 ---
 
-## 6. Deploy reguli Firestore
+## 6. Deploy reguli și indexuri Firestore
 
 Asigură-te că ești autentificat în Firebase CLI (`firebase login`) și că proiectul corect este selectat (`firebase use <PROJECT_ID>`), apoi rulează:
 
 ```bash
-firebase deploy --only firestore:rules
+firebase deploy --only firestore
 ```
 
-Configurația din `firebase.json` mapează `firestore.rules` direct pe baza de date numită a aplicației (`ai-studio-android-qelion-3ac96722-83b2-4e74-97b3-738c16b58e87`).
+Configurația din `firebase.json` mapează atât `firestore.rules`, cât și `firestore.indexes.json` direct pe baza de date numită a aplicației (`ai-studio-android-qelion-3ac96722-83b2-4e74-97b3-738c16b58e87`).
+
+### Diferența dintre `firestore:rules` și `firestore`
+
+- **`firebase deploy --only firestore:rules`** publică **exclusiv** regulile de securitate (`firestore.rules`) și **omite** indexurile declarate în `firestore.indexes.json`. Fără indexul single-field `COLLECTION_GROUP` (`ASCENDING`) pe `messages.userId`, interogările `collectionGroup("messages").whereEqualTo("userId", uid)` folosite la ștergerea completă a datelor din cloud și la reconcilierea mesajelor orfane eșuează în producție cu `FAILED_PRECONDITION`.
+- **`firebase deploy --only firestore`** publică **configurația Firestore completă** declarată în `firebase.json` — atât regulile de securitate (`firestore.rules`), cât și indexurile (`firestore.indexes.json`, unde nu sunt necesare indexuri compuse pentru interogările actuale, ci doar `fieldOverride`-ul `COLLECTION_GROUP` pe `messages.userId`). Este comanda recomandată pentru a menține regulile și indexurile sincronizate.
+
