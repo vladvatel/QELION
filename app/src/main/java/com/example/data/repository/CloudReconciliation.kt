@@ -1112,9 +1112,10 @@ object CloudOperationReconciler {
     /**
      * Verifies a cancelled/timed-out `deleteAllCloudData()` against the server in strict order:
      * 1. `conversations` collection empty.
-     * 2. `memoryFacts` collection empty.
-     * 3. **Only after** both collections are confirmed empty, verifies `users/{uid}` profile doc
-     *    no longer exists.
+     * 2. No orphan `messages` documents remain (when [hasAnyOrphanMessageOnServer] is supplied).
+     * 3. `memoryFacts` collection empty.
+     * 4. **Only after** all collections above are confirmed empty, verifies `users/{uid}` profile
+     *    doc no longer exists.
      *
      * If incomplete and [resumeDeletion] is provided, resumes deletion from the incomplete stage
      * (keeping strict ordering so the profile doc is deleted last), then re-runs the full
@@ -1126,10 +1127,12 @@ object CloudOperationReconciler {
         profileExistsOnServer: suspend () -> Boolean,
         resumeDeletion: (suspend () -> Unit)? = null,
         timeoutMs: Long = DEFAULT_VERIFY_TIMEOUT_MS,
-        isSessionActive: () -> Boolean
+        isSessionActive: () -> Boolean,
+        hasAnyOrphanMessageOnServer: (suspend () -> Boolean)? = null
     ): ReconciliationOutcome = guardVerification(isSessionActive) {
         val initialCheck = checkAllCloudDataDeleted(
             hasAnyConversationOnServer = hasAnyConversationOnServer,
+            hasAnyOrphanMessageOnServer = hasAnyOrphanMessageOnServer,
             hasAnyMemoryFactOnServer = hasAnyMemoryFactOnServer,
             profileExistsOnServer = profileExistsOnServer,
             timeoutMs = timeoutMs,
@@ -1148,6 +1151,7 @@ object CloudOperationReconciler {
 
         checkAllCloudDataDeleted(
             hasAnyConversationOnServer = hasAnyConversationOnServer,
+            hasAnyOrphanMessageOnServer = hasAnyOrphanMessageOnServer,
             hasAnyMemoryFactOnServer = hasAnyMemoryFactOnServer,
             profileExistsOnServer = profileExistsOnServer,
             timeoutMs = timeoutMs,
@@ -1158,6 +1162,7 @@ object CloudOperationReconciler {
 
     private suspend fun checkAllCloudDataDeleted(
         hasAnyConversationOnServer: suspend () -> Boolean,
+        hasAnyOrphanMessageOnServer: (suspend () -> Boolean)?,
         hasAnyMemoryFactOnServer: suspend () -> Boolean,
         profileExistsOnServer: suspend () -> Boolean,
         timeoutMs: Long,
@@ -1171,6 +1176,17 @@ object CloudOperationReconciler {
                 reason = "conversations_remaining",
                 resumeAttempted = resumeAttempted
             )
+        }
+
+        if (hasAnyOrphanMessageOnServer != null) {
+            val hasOrphanMessages = runStep(timeoutMs, isSessionActive, hasAnyOrphanMessageOnServer)
+                ?: return ReconciliationOutcome.StaleSession
+            if (hasOrphanMessages) {
+                return ReconciliationOutcome.StillPending(
+                    reason = "orphan_messages_remaining",
+                    resumeAttempted = resumeAttempted
+                )
+            }
         }
 
         val hasFacts = runStep(timeoutMs, isSessionActive, hasAnyMemoryFactOnServer)

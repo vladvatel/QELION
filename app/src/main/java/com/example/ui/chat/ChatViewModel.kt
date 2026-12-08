@@ -522,10 +522,15 @@ class ChatViewModel(
                     if (err != null) {
                         errorLogger("Delete all cloud data failed (${LogRedactor.summarizeThrowable(err)})")
                     }
-                    val errorRes = if (err != null && FirestoreReadFallback.isOfflineOrTimeoutError(err)) {
-                        R.string.error_cloud_delete_offline
-                    } else {
-                        R.string.sync_error_generic
+                    val errorRes = when {
+                        err != null && FirestoreReadFallback.isOfflineOrTimeoutError(err) ->
+                            R.string.error_cloud_delete_offline
+                        err != null && FirestoreReadFallback.isMissingIndexError(err) ->
+                            R.string.error_cloud_delete_index_required
+                        err != null && FirestoreReadFallback.isPermissionDeniedError(err) ->
+                            R.string.error_cloud_delete_permission
+                        else ->
+                            R.string.sync_error_generic
                     }
                     _uiState.update {
                         it.copy(

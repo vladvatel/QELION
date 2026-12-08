@@ -4,6 +4,7 @@ const {
   assertSucceeds,
 } = require("@firebase/rules-unit-testing");
 const { test, before, after, beforeEach } = require("node:test");
+const assert = require("node:assert/strict");
 const fs = require("node:fs");
 
 let testEnv;
@@ -648,4 +649,115 @@ test("Document size, enum, type, negative timestamp, parent-child ID, and userId
     })
   );
 });
+
+test("collectionGroup('messages') enforces owner-only list, supports orphan cleanup, and isolates users", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+  const now = new Date(Date.now() - 1000);
+
+  // Seed active & orphan messages for Alice and Bob without tripping creation order.
+  await testEnv.withSecurityRulesDisabled(async (context) => {
+    const adminDb = context.firestore();
+    const aliceActiveConv = adminDb.collection("users").doc(ALICE_UID).collection("conversations").doc("conv-active");
+    await aliceActiveConv.set({
+      userId: ALICE_UID,
+      title: "Alice active",
+      clientCreatedAt: 100,
+      clientUpdatedAt: 100,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await aliceActiveConv.collection("messages").doc("msg-shared-id").set({
+      userId: ALICE_UID,
+      conversationId: "conv-active",
+      role: "USER",
+      content: "Alice active msg",
+      clientCreatedAt: 101,
+      failed: false,
+      createdAt: now,
+      updatedAt: now,
+    });
+    // Orphan message for Alice (parent conversation document does NOT exist)
+    await adminDb
+      .collection("users")
+      .doc(ALICE_UID)
+      .collection("conversations")
+      .doc("conv-deleted-parent")
+      .collection("messages")
+      .doc("msg-shared-id")
+      .set({
+        userId: ALICE_UID,
+        conversationId: "conv-deleted-parent",
+        role: "ASSISTANT",
+        content: "Alice orphan msg",
+        clientCreatedAt: 102,
+        failed: false,
+        createdAt: now,
+        updatedAt: now,
+      });
+
+    // Orphan message for Bob (must never be visible or deletable by Alice)
+    await adminDb
+      .collection("users")
+      .doc(BOB_UID)
+      .collection("conversations")
+      .doc("bob-deleted-parent")
+      .collection("messages")
+      .doc("bob-orphan-1")
+      .set({
+        userId: BOB_UID,
+        conversationId: "bob-deleted-parent",
+        role: "USER",
+        content: "Bob private orphan",
+        clientCreatedAt: 103,
+        failed: false,
+        createdAt: now,
+        updatedAt: now,
+      });
+  });
+
+  // Unauthenticated and unfiltered collectionGroup queries must fail.
+  await assertFails(unauthDb.collectionGroup("messages").where("userId", "==", ALICE_UID).get());
+  await assertFails(aliceDb.collectionGroup("messages").get());
+  await assertFails(bobDb.collectionGroup("messages").where("userId", "==", ALICE_UID).get());
+
+  // Owner-scoped query returns ONLY Alice's active + orphan messages (never Bob's).
+  const aliceSnap = await assertSucceeds(
+    aliceDb.collectionGroup("messages").where("userId", "==", ALICE_UID).get()
+  );
+  const alicePaths = aliceSnap.docs.map((d) => d.ref.path).sort();
+  assert.deepEqual(alicePaths, [
+    `users/${ALICE_UID}/conversations/conv-active/messages/msg-shared-id`,
+    `users/${ALICE_UID}/conversations/conv-deleted-parent/messages/msg-shared-id`,
+  ]);
+
+  // Alice can delete her own orphan message even though parent conversation doc is absent.
+  const aliceOrphanRef = aliceDb
+    .collection("users")
+    .doc(ALICE_UID)
+    .collection("conversations")
+    .doc("conv-deleted-parent")
+    .collection("messages")
+    .doc("msg-shared-id");
+  await assertSucceeds(aliceOrphanRef.delete());
+
+  // Alice cannot delete Bob's orphan message.
+  const bobOrphanRef = aliceDb
+    .collection("users")
+    .doc(BOB_UID)
+    .collection("conversations")
+    .doc("bob-deleted-parent")
+    .collection("messages")
+    .doc("bob-orphan-1");
+  await assertFails(bobOrphanRef.delete());
+
+  // Bob's orphan message remains intact.
+  const bobSnap = await assertSucceeds(
+    bobDb.collectionGroup("messages").where("userId", "==", BOB_UID).get()
+  );
+  assert.equal(bobSnap.size, 1);
+  assert.equal(bobSnap.docs[0].id, "bob-orphan-1");
+});
+
 

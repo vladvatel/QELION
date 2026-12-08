@@ -2,7 +2,8 @@
   "firestore": [
     {
       "database": "ai-studio-android-qelion-3ac96722-83b2-4e74-97b3-738c16b58e87",
-      "rules": "firestore.rules"
+      "rules": "firestore.rules",
+      "indexes": "firestore.indexes.json"
     }
   ],
   "emulators": {

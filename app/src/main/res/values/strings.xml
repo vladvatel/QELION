@@ -137,6 +137,8 @@
     <string name="error_doc_too_many_entries">Documentul „%1$s” conține prea multe elemente interne și a fost respins din motive de siguranță.</string>
     <string name="error_doc_xml_too_large">O secțiune XML din „%1$s” depășește limita maximă de siguranță.</string>
     <string name="error_doc_pdf_too_many_pages">Documentul PDF „%1$s” depășește limita maximă acceptată de %2$d pagini.</string>
+    <string name="error_doc_pdf_memory_limit">Documentul PDF „%1$s” necesită prea multă memorie pentru a fi procesat în siguranță. Încearcă un fișier mai mic sau mai simplu.</string>
+    <string name="error_doc_pdf_invalid">Fișierul „%1$s” nu este un document PDF valid sau este corupt.</string>
     <string name="error_doc_timeout">Procesarea fișierului „%1$s” a depășit timpul maxim permis.</string>
     <string name="error_storage_create_conversation">Nu s-a putut crea conversația. Mesajul tău a fost păstrat; verifică conexiunea și încearcă din nou.</string>
     <string name="error_storage_save_message">Nu s-a putut salva mesajul. Textul și documentul atașat au fost păstrate; încearcă din nou.</string>
@@ -177,6 +179,8 @@
     <string name="sync_error_offline_migration">Nu există conexiune la internet. Datele locale au fost păstrate și se vor sincroniza când revii online.</string>
     <string name="sync_error_async_write_failed">O modificare locală nu a putut fi confirmată în cloud. Verifică conexiunea sau permisiunile contului.</string>
     <string name="error_cloud_delete_offline">Ștergerea datelor din cloud necesită o conexiune activă la internet pentru confirmarea serverului.</string>
+    <string name="error_cloud_delete_index_required">Ștergerea completă din cloud nu a putut verifica mesajele orfane deoarece indexul Firestore necesar nu este configurat.</string>
+    <string name="error_cloud_delete_permission">Ștergerea datelor din cloud a fost refuzată din lipsă de permisiuni. Reautentifică-te și încearcă din nou.</string>
 
     <!-- Surse căutare web -->
     <string name="web_sources_title">Surse web</string>

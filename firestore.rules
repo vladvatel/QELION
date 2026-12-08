@@ -168,5 +168,15 @@ service cloud.firestore {
         allow delete: if isOwner(userId) && isValidId(userId) && isValidId(factId);
       }
     }
+
+    // Allows owner-scoped collectionGroup("messages") queries for complete bulk deletion
+    // and reconciliation, including orphan messages whose parent conversation document was
+    // already deleted. Individual get/create/update/delete remain strictly restricted to
+    // /users/{userId}/conversations/{conversationId}/messages/{messageId}.
+    match /{path=**}/messages/{messageId} {
+      allow list: if isSignedIn() &&
+                     isValidId(request.auth.uid) &&
+                     resource.data.userId == request.auth.uid;
+    }
   }
 }

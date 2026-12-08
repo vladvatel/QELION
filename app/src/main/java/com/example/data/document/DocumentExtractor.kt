@@ -12,6 +12,7 @@ import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException
 import com.tom_roush.pdfbox.text.PDFTextStripper
+import com.tom_roush.pdfbox.text.TextPosition
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
@@ -327,6 +328,10 @@ class AndroidDocumentExtractor(
                 context.getString(R.string.error_doc_unsupported, fileName)
             )
 
+        // Pre-allocate memory-limit error copy before parsing so reporting an OOM avoids
+        // allocating formatted Android resources under low-memory pressure.
+        val preAllocatedMemoryError = context.getString(R.string.error_doc_pdf_memory_limit, fileName)
+
         try {
             val (rawText, truncatedDuringRead) = withTimeout(EXTRACTION_TIMEOUT_MS) {
                 resolver.openInputStream(uri)?.use { rawStream ->
@@ -404,6 +409,14 @@ class AndroidDocumentExtractor(
             DocumentExtractionResult.Error(
                 context.getString(R.string.error_doc_pdf_too_many_pages, fileName, e.maxPages)
             )
+        } catch (e: PdfMemoryLimitExceededException) {
+            Log.w(TAG, "PDF memory guard triggered (reason=${e.reason.name})")
+            DocumentExtractionResult.Error(preAllocatedMemoryError)
+        } catch (_: InvalidPdfFormatException) {
+            Log.w(TAG, "Invalid PDF header rejected")
+            DocumentExtractionResult.Error(
+                context.getString(R.string.error_doc_pdf_invalid, fileName)
+            )
         } catch (_: InvalidPasswordException) {
             Log.w(TAG, "Encrypted PDF rejected (format=${format.name})")
             DocumentExtractionResult.Error(
@@ -413,6 +426,11 @@ class AndroidDocumentExtractor(
                     "Documentul PDF este protejat cu parolă."
                 )
             )
+        } catch (_: OutOfMemoryError) {
+            // Explicit handling of OutOfMemoryError only (never broad Throwable).
+            // All PDF handles and temp files have already been released by PdfSafeExtractor.
+            Log.e(TAG, "Document extraction aborted due to OutOfMemoryError")
+            DocumentExtractionResult.Error(preAllocatedMemoryError)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to extract document (format=${format.name}, type=${e::class.java.simpleName})")
             DocumentExtractionResult.Error(
@@ -453,45 +471,68 @@ class AndroidDocumentExtractor(
     }
 
     private suspend fun extractPdfText(inputStream: InputStream): Pair<String, Boolean> {
-        pdfBoxInitializer.ensureInitialized {
-            PDFBoxResourceLoader.init(context.applicationContext)
+        val coroutineCtx = currentCoroutineContext()
+        val limits = PdfExtractionLimits(
+            maxFileSizeBytes = MAX_FILE_SIZE_BYTES,
+            maxExtractedChars = MAX_EXTRACTED_CHARS,
+            maxPages = MAX_PDF_PAGES
+        )
+        return PdfSafeExtractor.extractWithManagedResources(
+            inputStream = inputStream,
+            tempRootDir = context.cacheDir,
+            limits = limits,
+            checkCancelled = { coroutineCtx.ensureActive() },
+            onBeforeOpen = {
+                pdfBoxInitializer.ensureInitialized {
+                    PDFBoxResourceLoader.init(context.applicationContext)
+                }
+            },
+            openDocument = { inputFile, scratchDir, activeLimits ->
+                val memorySetting = MemoryUsageSetting
+                    .setupTempFileOnly(activeLimits.maxScratchBytes)
+                    .setTempDir(scratchDir)
+                val pdDocument = PDDocument.load(inputFile, memorySetting)
+                PdfBoxDocumentHandle(pdDocument)
+            }
+        )
+    }
+
+    private class PdfBoxDocumentHandle(
+        private val document: PDDocument
+    ) : PdfDocumentHandle {
+        private val stripper = BoundedPdfTextStripper().apply {
+            sortByPosition = true
         }
-        // Stream PDF scratch buffers to temp files (cleaned automatically on PDDocument.close()).
-        return PDDocument.load(inputStream, MemoryUsageSetting.setupTempFileOnly()).use { document ->
-            val totalPages = document.numberOfPages
-            if (totalPages > MAX_PDF_PAGES) {
-                throw PdfPageLimitExceededException(totalPages, MAX_PDF_PAGES)
+
+        override val pageCount: Int
+            get() = document.numberOfPages
+
+        override fun writePageText(
+            pageNumber: Int,
+            writer: BoundedTextWriter,
+            glyphBudget: PageGlyphBudget
+        ) {
+            stripper.activeGlyphBudget = glyphBudget
+            stripper.startPage = pageNumber
+            stripper.endPage = pageNumber
+            try {
+                stripper.writeText(document, writer)
+            } finally {
+                stripper.activeGlyphBudget = null
             }
-            val stripper = PDFTextStripper().apply {
-                sortByPosition = true
-            }
-            val sb = StringBuilder()
-            var truncated = false
-            for (page in 1..totalPages) {
-                currentCoroutineContext().ensureActive()
-                stripper.startPage = page
-                stripper.endPage = page
-                val pageText = stripper.getText(document)
-                if (pageText.isNotEmpty()) {
-                    val remaining = (MAX_EXTRACTED_CHARS + 1) - sb.length
-                    if (pageText.length > remaining) {
-                        sb.append(pageText, 0, remaining)
-                        truncated = true
-                        break
-                    } else {
-                        sb.append(pageText)
-                    }
-                }
-                if (sb.length > MAX_EXTRACTED_CHARS) {
-                    truncated = true
-                    break
-                }
-            }
-            if (sb.length > MAX_EXTRACTED_CHARS) {
-                truncated = true
-                sb.setLength(MAX_EXTRACTED_CHARS)
-            }
-            sb.toString() to truncated
+        }
+
+        override fun close() {
+            document.close()
+        }
+    }
+
+    private class BoundedPdfTextStripper : PDFTextStripper() {
+        var activeGlyphBudget: PageGlyphBudget? = null
+
+        override fun processTextPosition(text: TextPosition) {
+            activeGlyphBudget?.recordGlyph()
+            super.processTextPosition(text)
         }
     }
 

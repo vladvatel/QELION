@@ -628,8 +628,12 @@ data class CloudDeletionSummary(
     val conversationsDeleted: Int,
     val messagesDeleted: Int,
     val memoryFactsDeleted: Int,
-    val profileDeleted: Boolean
-)
+    val profileDeleted: Boolean,
+    val orphanMessagesDeleted: Int = 0
+) {
+    val totalMessagesDeleted: Int
+        get() = messagesDeleted + orphanMessagesDeleted
+}
 
 /**
  * Pure paginated deletion helper used by `deleteConversation` and `deleteAllCloudData`.
@@ -639,12 +643,59 @@ data class CloudDeletionSummary(
  * against infinite loops if the backend repeatedly returns identical document IDs.
  */
 object PaginatedCloudDeleter {
+    const val MAX_FIRESTORE_BATCH_WRITES = 500
     const val DEFAULT_MESSAGE_PAGE_SIZE = 400
     const val DEFAULT_CONVERSATION_PAGE_SIZE = 100
     const val DEFAULT_FACT_PAGE_SIZE = 400
     const val DEFAULT_PAGE_READ_TIMEOUT_MS = 15_000L
     const val DEFAULT_BATCH_COMMIT_TIMEOUT_MS = 20_000L
     const val DEFAULT_DOC_DELETE_TIMEOUT_MS = 15_000L
+
+    private val VALID_PATH_ID_REGEX = Regex("^[a-zA-Z0-9_\\-]{1,128}$")
+
+    /**
+     * Defense-in-depth validator ensuring a Firestore document path returned by a
+     * `collectionGroup("messages")` query strictly belongs to
+     * `users/{uid}/conversations/{conversationId}/messages/{messageId}` with valid ID segments.
+     */
+    fun isOwnedMessageDocumentPath(uid: String, documentPath: String): Boolean {
+        if (!VALID_PATH_ID_REGEX.matches(uid) || documentPath.isBlank()) return false
+        if (documentPath.startsWith("/") || documentPath.endsWith("/")) return false
+        val segments = documentPath.split('/')
+        if (segments.size != 6) return false
+        return segments[0] == "users" &&
+            segments[1] == uid &&
+            segments[2] == "conversations" &&
+            VALID_PATH_ID_REGEX.matches(segments[3]) &&
+            segments[4] == "messages" &&
+            VALID_PATH_ID_REGEX.matches(segments[5])
+    }
+
+    /**
+     * Verifies every document in a `collectionGroup("messages")` batch strictly belongs to [uid]
+     * by both document path namespace and `userId` field before adding it to a delete batch.
+     *
+     * Throws [SecurityException] (without leaking raw UIDs/paths) if any foreign or unexpected
+     * document is encountered so the batch is aborted rather than deleting foreign data or
+     * silently masking an inconsistent query result.
+     */
+    fun <M> requireAllOwnedMessages(
+        uid: String,
+        page: List<M>,
+        pathOf: (M) -> String,
+        ownerUidOf: (M) -> String?
+    ): List<M> {
+        for (item in page) {
+            val path = pathOf(item)
+            val owner = ownerUidOf(item)
+            if (!isOwnedMessageDocumentPath(uid, path) || owner != uid) {
+                throw SecurityException(
+                    "Refused to delete message outside authenticated owner namespace during bulk cloud deletion."
+                )
+            }
+        }
+        return page
+    }
 
     /**
      * Deletes a single flat collection in pages where [deleteBatch] performs ONE batch commit.
@@ -664,7 +715,9 @@ object PaginatedCloudDeleter {
         fetchNextPage: suspend (limit: Int) -> List<T>,
         deleteBatch: suspend (List<T>) -> Unit
     ): Int {
-        require(pageSize > 0) { "pageSize must be positive" }
+        require(pageSize in 1..MAX_FIRESTORE_BATCH_WRITES) {
+            "pageSize must be between 1 and $MAX_FIRESTORE_BATCH_WRITES"
+        }
         var totalDeleted = 0
         var previousPageIds: Set<String>? = null
 
@@ -698,12 +751,17 @@ object PaginatedCloudDeleter {
      *    b. Delete that conversation's parent document (`conversationDeleteTimeoutMs`).
      *    c. Proceed to the next conversation.
      * 3. Repeat step 1 until the conversations collection returns empty (with duplicate-page progress guard).
-     * 4. Delete all memory facts in pages (`memoryFactPageReadTimeoutMs` / `memoryFactBatchCommitTimeoutMs`).
-     * 5. Delete the user profile document last (`profileDeleteTimeoutMs`).
+     * 4. When [fetchOrphanMessagePage] and [deleteOrphanMessageBatch] are provided, drain any
+     *    remaining orphan messages (whose parent conversation documents were already deleted) via
+     *    owner-scoped `collectionGroup("messages")` pagination using [orphanMessageIdOf] (which
+     *    SHOULD return the full document path so identical message IDs across different deleted
+     *    conversations never collide in the progress guard).
+     * 5. Delete all memory facts in pages (`memoryFactPageReadTimeoutMs` / `memoryFactBatchCommitTimeoutMs`).
+     * 6. Delete the user profile document last (`profileDeleteTimeoutMs`).
      *
-     * Safe to resume after any failure or cancellation: previously deleted messages and
-     * conversations are already absent on the server, and any conversation whose messages failed
-     * to drain keeps its parent document intact until the next attempt finishes draining it.
+     * Safe to resume after any failure or cancellation: previously deleted messages, orphan
+     * messages, and conversations are already absent on the server, and the user profile document
+     * is never deleted until all conversations, orphan messages, and memory facts are confirmed empty.
      */
     suspend fun <C, M, F> deleteAllCloudUserData(
         conversationPageSize: Int = DEFAULT_CONVERSATION_PAGE_SIZE,
@@ -720,9 +778,15 @@ object PaginatedCloudDeleter {
         deleteConversationDoc: suspend (conversation: C) -> Unit,
         fetchMemoryFactPage: suspend (limit: Int) -> List<F>,
         deleteMemoryFactBatch: suspend (page: List<F>) -> Unit,
-        deleteProfileDoc: suspend () -> Unit
+        deleteProfileDoc: suspend () -> Unit,
+        orphanMessageIdOf: (M) -> String = messageIdOf,
+        fetchOrphanMessagePage: (suspend (limit: Int) -> List<M>)? = null,
+        deleteOrphanMessageBatch: (suspend (page: List<M>) -> Unit)? = null
     ): CloudDeletionSummary {
         require(conversationPageSize > 0) { "conversationPageSize must be positive" }
+        require((fetchOrphanMessagePage == null) == (deleteOrphanMessageBatch == null)) {
+            "fetchOrphanMessagePage and deleteOrphanMessageBatch must both be provided or both be null"
+        }
         var totalConversationsDeleted = 0
         var totalMessagesDeleted = 0
         var previousConversationPageIds: Set<String>? = null
@@ -768,7 +832,22 @@ object PaginatedCloudDeleter {
             previousConversationPageIds = currentConvIds
         }
 
-        // 3) Drain memory facts in pages with their own independent read/commit timeouts.
+        // 3) Drain any orphan messages left behind under deleted conversation parent documents.
+        val totalOrphanMessagesDeleted = if (fetchOrphanMessagePage != null && deleteOrphanMessageBatch != null) {
+            deleteAllInPages(
+                pageSize = messagePageSize,
+                readTimeoutMs = timeouts.messagePageReadTimeoutMs,
+                commitTimeoutMs = timeouts.messageBatchCommitTimeoutMs,
+                ensureActiveSession = ensureActiveSession,
+                idOf = orphanMessageIdOf,
+                fetchNextPage = fetchOrphanMessagePage,
+                deleteBatch = deleteOrphanMessageBatch
+            )
+        } else {
+            0
+        }
+
+        // 4) Drain memory facts in pages with their own independent read/commit timeouts.
         val totalFactsDeleted = deleteAllInPages(
             pageSize = memoryFactPageSize,
             readTimeoutMs = timeouts.memoryFactPageReadTimeoutMs,
@@ -779,7 +858,7 @@ object PaginatedCloudDeleter {
             deleteBatch = deleteMemoryFactBatch
         )
 
-        // 4) Delete the user profile document last.
+        // 5) Delete the user profile document last.
         currentCoroutineContext().ensureActive()
         ensureActiveSession()
         withTimeout(timeouts.profileDeleteTimeoutMs) {
@@ -790,7 +869,8 @@ object PaginatedCloudDeleter {
             conversationsDeleted = totalConversationsDeleted,
             messagesDeleted = totalMessagesDeleted,
             memoryFactsDeleted = totalFactsDeleted,
-            profileDeleted = true
+            profileDeleted = true,
+            orphanMessagesDeleted = totalOrphanMessagesDeleted
         )
     }
 }

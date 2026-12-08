@@ -188,14 +188,41 @@ object FirestoreReadFallback {
         }
     }
 
+    enum class CloudDeleteErrorCategory {
+        OFFLINE_OR_TIMEOUT,
+        MISSING_INDEX,
+        PERMISSION_DENIED,
+        GENERIC
+    }
+
+    internal fun classifyFirestoreCodeName(codeName: String?): CloudDeleteErrorCategory = when (codeName) {
+        "UNAVAILABLE", "DEADLINE_EXCEEDED" -> CloudDeleteErrorCategory.OFFLINE_OR_TIMEOUT
+        "FAILED_PRECONDITION" -> CloudDeleteErrorCategory.MISSING_INDEX
+        "PERMISSION_DENIED" -> CloudDeleteErrorCategory.PERMISSION_DENIED
+        else -> CloudDeleteErrorCategory.GENERIC
+    }
+
     fun isOfflineOrTimeoutError(error: Throwable): Boolean {
         if (error is TimeoutCancellationException) return true
-        val firestoreError = generateSequence(error) { it.cause }
+        val firestoreError = findFirestoreException(error) ?: return false
+        return classifyFirestoreCodeName(firestoreError.code.name) == CloudDeleteErrorCategory.OFFLINE_OR_TIMEOUT
+    }
+
+    fun isMissingIndexError(error: Throwable): Boolean {
+        val firestoreError = findFirestoreException(error) ?: return false
+        return classifyFirestoreCodeName(firestoreError.code.name) == CloudDeleteErrorCategory.MISSING_INDEX
+    }
+
+    fun isPermissionDeniedError(error: Throwable): Boolean {
+        if (generateSequence(error) { it.cause }.any { it is SecurityException }) return true
+        val firestoreError = findFirestoreException(error) ?: return false
+        return classifyFirestoreCodeName(firestoreError.code.name) == CloudDeleteErrorCategory.PERMISSION_DENIED
+    }
+
+    private fun findFirestoreException(error: Throwable): FirebaseFirestoreException? =
+        generateSequence(error) { it.cause }
             .filterIsInstance<FirebaseFirestoreException>()
             .firstOrNull()
-        return firestoreError?.code == FirebaseFirestoreException.Code.UNAVAILABLE ||
-            firestoreError?.code == FirebaseFirestoreException.Code.DEADLINE_EXCEEDED
-    }
 }
 
 private val EMPTY_SERVER_CONFIRMED_IDS: StateFlow<Set<String>?> = MutableStateFlow(null)
@@ -1598,6 +1625,26 @@ class FirestoreConversationRepository(
             },
             deleteProfileDoc = {
                 userDocRef(uid).delete().await()
+            },
+            orphanMessageIdOf = { it.reference.path },
+            fetchOrphanMessagePage = { limit ->
+                db.collectionGroup("messages")
+                    .whereEqualTo("userId", uid)
+                    .limit(limit.toLong())
+                    .get(Source.SERVER)
+                    .await()
+                    .documents
+            },
+            deleteOrphanMessageBatch = { orphanPage ->
+                val verified = PaginatedCloudDeleter.requireAllOwnedMessages(
+                    uid = uid,
+                    page = orphanPage,
+                    pathOf = { it.reference.path },
+                    ownerUidOf = { it.getString("userId") }
+                )
+                val batch = db.batch()
+                verified.forEach { doc -> batch.delete(doc.reference) }
+                batch.commit().await()
             }
         )
         if (isActiveSession(uid)) {
@@ -1791,7 +1838,15 @@ class FirestoreConversationRepository(
                     executeBulkCloudDeletion(uid)
                 },
                 timeoutMs = SERVER_OP_TIMEOUT_MS,
-                isSessionActive = { isActiveSession(uid) }
+                isSessionActive = { isActiveSession(uid) },
+                hasAnyOrphanMessageOnServer = {
+                    !db.collectionGroup("messages")
+                        .whereEqualTo("userId", uid)
+                        .limit(1)
+                        .get(Source.SERVER)
+                        .await()
+                        .isEmpty
+                }
             )
         }
 
