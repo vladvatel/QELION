@@ -1,0 +1,22 @@
+name = "qelion-qwen-backend"
+main = "src/index.mjs"
+compatibility_date = "2025-05-01"
+
+[ai]
+binding = "AI"
+
+[[ratelimits]]
+name = "RATE_LIMITER"
+namespace_id = "1001"
+simple = { limit = 15, period = 60 }
+
+[vars]
+FIREBASE_PROJECT_ID = "gen-lang-client-0635302750"
+FIREBASE_PROJECT_NUMBER = "567441705729"
+APP_CHECK_ENFORCE = "true"
+GROQ_MODEL = "qwen/qwen3.8-27b"
+OPENROUTER_MODEL = "qwen/qwen3.8-27b:free"
+WORKERS_AI_MODEL = "@cf/qwen/qwen2.5-coder-32b-instruct"
+UPSTREAM_FIRST_CHUNK_TIMEOUT_MS = "12000"
+PROVIDER_COOLDOWN_MS = "60000"
+WORKERS_AI_ISOLATE_DAILY_CAP = "50"

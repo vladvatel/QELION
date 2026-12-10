@@ -15,6 +15,12 @@
 .cxx
 local.properties
 .env
+.dev.vars
+backend-worker/.dev.vars
+.wrangler/
+backend-worker/.wrangler/
+backend-worker/node_modules/
 debug.keystore
 *-debug.log
+
 

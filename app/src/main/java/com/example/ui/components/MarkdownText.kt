@@ -714,6 +714,7 @@ private fun AnnotatedString.Builder.appendInlineMarkdown(
     }
 
     var idx = 0
+    var nextLinkCloseHint = text.indexOf("](")
     while (idx < text.length) {
         when {
             // Backslash escape
@@ -829,7 +830,14 @@ private fun AnnotatedString.Builder.appendInlineMarkdown(
 
             // Markdown clickable link [label](url)
             text[idx] == '[' -> {
-                val parsedLink = parseMarkdownLinkAt(text, idx)
+                if (nextLinkCloseHint in 0 until idx) {
+                    nextLinkCloseHint = text.indexOf("](", idx)
+                }
+                val parsedLink = if (nextLinkCloseHint != -1) {
+                    parseMarkdownLinkAt(text, idx)
+                } else {
+                    null
+                }
                 if (parsedLink != null) {
                     val (label, url, nextIdx) = parsedLink
                     if (isSafeExternalUrl(url)) {
@@ -927,7 +935,10 @@ private fun isItalicUnderscoreEnd(text: String, idx: Int): Boolean {
     return !next.isLetterOrDigit()
 }
 
-private fun parseMarkdownLinkAt(text: String, startIdx: Int): Triple<String, String, Int>? {
+private const val MAX_LINK_BRACKET_DEPTH = 16
+
+internal fun parseMarkdownLinkAt(text: String, startIdx: Int): Triple<String, String, Int>? {
+    if (startIdx < 0 || startIdx >= text.length || text[startIdx] != '[') return null
     var i = startIdx + 1
     var bracketDepth = 1
     while (i < text.length && bracketDepth > 0) {
@@ -936,8 +947,12 @@ private fun parseMarkdownLinkAt(text: String, startIdx: Int): Triple<String, Str
             continue
         }
         when (text[i]) {
-            '[' -> bracketDepth++
+            '[' -> {
+                bracketDepth++
+                if (bracketDepth > MAX_LINK_BRACKET_DEPTH) return null
+            }
             ']' -> bracketDepth--
+            '\n', '\r' -> return null
         }
         if (bracketDepth > 0) i++
     }
@@ -946,8 +961,26 @@ private fun parseMarkdownLinkAt(text: String, startIdx: Int): Triple<String, Str
     if (closeBracket + 1 >= text.length || text[closeBracket + 1] != '(') return null
 
     val urlStart = closeBracket + 2
-    val closeParen = text.indexOf(')', urlStart)
-    if (closeParen == -1) return null
+    var urlPos = urlStart
+    var parenDepth = 1
+    while (urlPos < text.length && parenDepth > 0) {
+        val ch = text[urlPos]
+        when {
+            ch == '\\' && urlPos + 1 < text.length -> urlPos += 2
+            ch == '(' -> {
+                parenDepth++
+                urlPos++
+            }
+            ch == ')' -> {
+                parenDepth--
+                if (parenDepth > 0) urlPos++
+            }
+            ch == '\n' || ch == '\r' -> return null
+            else -> urlPos++
+        }
+    }
+    if (parenDepth != 0) return null
+    val closeParen = urlPos
 
     val label = text.substring(startIdx + 1, closeBracket)
     val url = text.substring(urlStart, closeParen).trim()

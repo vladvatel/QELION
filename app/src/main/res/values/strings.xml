@@ -29,7 +29,7 @@
     <string name="dialog_rename_title">Redenumește conversația</string>
     <string name="dialog_rename_hint">Titlu conversație</string>
     <string name="dialog_delete_title">Ștergi conversația?</string>
-    <string name="dialog_delete_message">Conversația „%1$s” și toate mesajele asociate vor fi șterse definitiv din memoria locală.</string>
+    <string name="dialog_delete_message">Conversația „%1$s” și toate mesajele asociate vor fi șterse definitiv.</string>
 
     <!-- Composer & Documente -->
     <string name="composer_hint">Întreabă QELION...</string>
@@ -163,6 +163,7 @@
     <string name="auth_subheadline">Conectează-te acum cu Google direct din aplicație.</string>
     <string name="auth_feature_sync">Sincronizare a conversațiilor în timp real</string>
     <string name="auth_feature_memory">Memorie și documente salvate și sincronizate</string>
+    <string name="auth_feature_models">Acces la toate modelele QELION (în limitele planului)</string>
     <string name="auth_feature_native">Conectare securizată direct din aplicație</string>
     <string name="auth_account_section">Cont și sincronizare</string>
     <string name="auth_signed_in_badge">Sincronizat în cloud</string>
@@ -195,4 +196,23 @@
     <string name="notification_prompt_question">Vrei să fii notificat când QELION îți răspunde?</string>
     <string name="action_yes">Da</string>
     <string name="action_no">Nu</string>
+
+    <!-- Niveluri de raționament & Cascadă Qwen -->
+    <string name="reasoning_selector_title">Nivel de raționament</string>
+    <string name="reasoning_selector_subtitle">Selectează modelul și profunzimea analizei</string>
+    <string name="cd_select_reasoning_level">Selectează nivelul de raționament</string>
+    <string name="reasoning_level_low_title">Redus</string>
+    <string name="reasoning_level_low_desc">Gemini 3.5 Flash-Lite · Răspunsuri rapide pentru sarcini zilnice</string>
+    <string name="reasoning_level_medium_title">Mediu</string>
+    <string name="reasoning_level_medium_desc">Qwen3.8 27B (Groq / OpenRouter) · Qwen2.5 Coder 32B</string>
+    <string name="reasoning_level_high_title">Înalt</string>
+    <string name="reasoning_level_high_desc">Gemini 3.8 Flash · Echilibru avansat pentru analiză și cod</string>
+    <string name="reasoning_level_max_title">Maxim</string>
+    <string name="reasoning_level_max_desc">Gemini 4 Hydrogen · Raționament avansat și precizie maximă</string>
+    <string name="reasoning_medium_requires_google">⚠ Necesită autentificare cu Google</string>
+    <string name="error_current_tier_quota_exceeded">Modelul sau modelele curente au atins limita de utilizare. Selectează un alt grad de raționament pentru a continua.</string>
+    <string name="error_all_plans_quota_exceeded">Ai atins limita de utilizare a planului tău. Încearcă din nou mai târziu.</string>
+    <string name="error_qwen_backend_not_configured">Backendul Cloudflare Workers pentru nivelul Mediu nu este configurat încă. Configurează URL-ul Worker-ului după deploy.</string>
+    <string name="error_qwen_requires_google_auth">Nivelul Mediu este disponibil exclusiv pentru utilizatorii autentificați cu Google.</string>
+    <string name="qelion_qwen_backend_url" translatable="false"></string>
 </resources>

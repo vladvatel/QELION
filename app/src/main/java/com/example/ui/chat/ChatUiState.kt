@@ -5,6 +5,7 @@ import com.example.domain.model.AttachedDocument
 import com.example.domain.model.ChatMessage
 import com.example.domain.model.Conversation
 import com.example.domain.model.MemoryFact
+import com.example.domain.model.ReasoningLevel
 import com.example.domain.model.WebGroundingInfo
 import com.example.ui.components.CloudSyncStatus
 
@@ -34,5 +35,7 @@ data class ChatUiState(
     val thinkingStages: List<String> = emptyList(),
     val generationError: String? = null,
     val showNotificationPromptBar: Boolean = false,
-    val searchQuery: String = ""
+    val searchQuery: String = "",
+    val selectedReasoningLevel: ReasoningLevel = ReasoningLevel.DEFAULT,
+    val isSignedIn: Boolean = false
 )

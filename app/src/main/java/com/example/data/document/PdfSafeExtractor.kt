@@ -144,7 +144,12 @@ class BoundedTextWriter(
             wasTruncated = true
             throw PdfCharLimitReachedException()
         }
-        buffer.append(c.toChar())
+        val ch = c.toChar()
+        if (buffer.length == maxChars - 1 && Character.isHighSurrogate(ch)) {
+            wasTruncated = true
+            throw PdfCharLimitReachedException()
+        }
+        buffer.append(ch)
     }
 
     override fun write(cbuf: CharArray, off: Int, len: Int) {
@@ -159,7 +164,14 @@ class BoundedTextWriter(
             throw PdfCharLimitReachedException()
         }
         if (len > remaining) {
-            buffer.append(cbuf, off, remaining)
+            val safeRemaining = if (Character.isHighSurrogate(cbuf[off + remaining - 1])) {
+                remaining - 1
+            } else {
+                remaining
+            }
+            if (safeRemaining > 0) {
+                buffer.append(cbuf, off, safeRemaining)
+            }
             wasTruncated = true
             throw PdfCharLimitReachedException()
         }
@@ -178,7 +190,14 @@ class BoundedTextWriter(
             throw PdfCharLimitReachedException()
         }
         if (len > remaining) {
-            buffer.append(str, off, off + remaining)
+            val safeRemaining = if (Character.isHighSurrogate(str[off + remaining - 1])) {
+                remaining - 1
+            } else {
+                remaining
+            }
+            if (safeRemaining > 0) {
+                buffer.append(str, off, off + safeRemaining)
+            }
             wasTruncated = true
             throw PdfCharLimitReachedException()
         }
@@ -189,7 +208,12 @@ class BoundedTextWriter(
 
     override fun close() = Unit
 
-    fun snapshotText(): String = buffer.toString()
+    fun snapshotText(): String {
+        if (wasTruncated && buffer.isNotEmpty() && Character.isHighSurrogate(buffer[buffer.length - 1])) {
+            return buffer.substring(0, buffer.length - 1)
+        }
+        return buffer.toString()
+    }
 }
 
 /**

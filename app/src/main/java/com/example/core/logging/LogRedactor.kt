@@ -1,5 +1,7 @@
 package com.example.core.logging
 
+import com.example.core.text.safeTruncate
+
 /**
  * Redacts personal data, identifiers, emails, tokens, and concrete Firestore document paths
  * before diagnostic messages are emitted to Logcat.
@@ -11,6 +13,7 @@ object LogRedactor {
     private val BEARER_OR_JWT_REGEX = Regex(
         "(?i)(?:bearer\\s+[a-zA-Z0-9._~+/\\-=]+|eyJ[a-zA-Z0-9_\\-]+\\.[a-zA-Z0-9_\\-]+\\.[a-zA-Z0-9_\\-]+)"
     )
+    private val OAUTH_ACCESS_TOKEN_REGEX = Regex("ya29\\.[0-9A-Za-z._\\-]+")
     private val API_KEY_REGEX = Regex("AIza[0-9A-Za-z_\\-]{16,}")
     private val FIRESTORE_USER_PATH_REGEX = Regex(
         "users/[^/\\s,;\"')\\]]+(?:/conversations/[^/\\s,;\"')\\]]+(?:/messages/[^/\\s,;\"')\\]]+)?)?"
@@ -21,9 +24,14 @@ object LogRedactor {
     private val UUID_REGEX = Regex(
         "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
     )
-    private val UID_KEY_VALUE_REGEX = Regex(
-        "(?i)(uid|userId|user_id|email|token|secret)\\s*[:=]\\s*[^\\s,;}\"']+"
+    private val JSON_AUTH_FIELD_REGEX = Regex(
+        "(\"(?:uid|userId|user_id|email|token|access_token|refresh_token|id_token|secret)\"\\s*:\\s*\")[^\"]*(\")",
+        RegexOption.IGNORE_CASE
     )
+    private val UID_KEY_VALUE_REGEX = Regex(
+        "(?i)(uid|userId|user_id|email|token|access_token|refresh_token|id_token|secret)\\s*[:=]\\s*[^\\s,;}\"']+"
+    )
+    private const val MAX_PRE_REGEX_INPUT_LENGTH = 4_000
     private const val MAX_MESSAGE_LENGTH = 240
 
     /**
@@ -49,8 +57,8 @@ object LogRedactor {
     }
 
     /**
-     * Strips emails, JWT/bearer tokens, API keys, UUIDs, key-value auth fields, and concrete
-     * Firestore document paths from a technical error message.
+     * Strips emails, JWT/bearer/OAuth tokens, API keys, UUIDs, JSON/key-value auth fields, and
+     * concrete Firestore document paths from a technical error message.
      */
     fun sanitizeMessage(raw: String?): String {
         if (raw.isNullOrBlank()) return "none"
@@ -58,7 +66,9 @@ object LogRedactor {
             .replace("\r", " ")
             .replace("\n", " ")
             .trim()
+            .safeTruncate(MAX_PRE_REGEX_INPUT_LENGTH)
         cleaned = BEARER_OR_JWT_REGEX.replace(cleaned, "[REDACTED_TOKEN]")
+        cleaned = OAUTH_ACCESS_TOKEN_REGEX.replace(cleaned, "[REDACTED_TOKEN]")
         cleaned = API_KEY_REGEX.replace(cleaned, "[REDACTED_KEY]")
         cleaned = EMAIL_REGEX.replace(cleaned, "[REDACTED_EMAIL]")
         cleaned = FIRESTORE_MEMORY_PATH_REGEX.replace(cleaned) { match ->
@@ -67,13 +77,16 @@ object LogRedactor {
         cleaned = FIRESTORE_USER_PATH_REGEX.replace(cleaned) { match ->
             redactFirestorePath(match.value) ?: "users/{uid}"
         }
+        cleaned = JSON_AUTH_FIELD_REGEX.replace(cleaned) { match ->
+            "${match.groupValues[1]}[REDACTED]${match.groupValues[2]}"
+        }
         cleaned = UID_KEY_VALUE_REGEX.replace(cleaned) { match ->
             val key = match.groupValues[1]
             "$key=[REDACTED]"
         }
         cleaned = UUID_REGEX.replace(cleaned, "{id}")
         return if (cleaned.length > MAX_MESSAGE_LENGTH) {
-            cleaned.take(MAX_MESSAGE_LENGTH) + "…"
+            cleaned.safeTruncate(MAX_MESSAGE_LENGTH) + "…"
         } else {
             cleaned
         }

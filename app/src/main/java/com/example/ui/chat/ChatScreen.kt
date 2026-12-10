@@ -78,6 +78,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -129,13 +130,7 @@ import com.example.ui.theme.QelionTextPrimary
 import com.example.ui.theme.QelionTextSecondary
 import kotlinx.coroutines.launch
 
-private val SUPPORTED_DOCUMENT_MIME_TYPES = arrayOf(
-    "application/pdf",
-    "text/plain",
-    "text/markdown",
-    "text/x-markdown",
-    "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-)
+private val SUPPORTED_DOCUMENT_MIME_TYPES = arrayOf("*/*")
 
 @Composable
 fun QelionApp(
@@ -151,12 +146,19 @@ fun QelionApp(
     val scope = rememberCoroutineScope()
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
 
-    var renameTarget by remember { mutableStateOf<Conversation?>(null) }
-    var deleteTarget by remember { mutableStateOf<Conversation?>(null) }
-    var showAboutDialog by remember { mutableStateOf(false) }
-    var showSettingsDialog by remember { mutableStateOf(false) }
-    var showDeveloperProfilesDialog by remember { mutableStateOf(false) }
-    var showDeleteCloudDataDialog by remember { mutableStateOf(false) }
+    var renameTargetId by rememberSaveable { mutableStateOf<String?>(null) }
+    var deleteTargetId by rememberSaveable { mutableStateOf<String?>(null) }
+    var showAboutDialog by rememberSaveable { mutableStateOf(false) }
+    var showSettingsDialog by rememberSaveable { mutableStateOf(false) }
+    var showDeveloperProfilesDialog by rememberSaveable { mutableStateOf(false) }
+    var showDeleteCloudDataDialog by rememberSaveable { mutableStateOf(false) }
+
+    val renameTarget = remember(renameTargetId, uiState.conversations) {
+        renameTargetId?.let { id -> uiState.conversations.firstOrNull { it.id == id } }
+    }
+    val deleteTarget = remember(deleteTargetId, uiState.conversations) {
+        deleteTargetId?.let { id -> uiState.conversations.firstOrNull { it.id == id } }
+    }
 
     val context = LocalContext.current
     val activity = remember(context) { context.findActivity() }
@@ -230,8 +232,8 @@ fun QelionApp(
                     onSearchQueryChange = viewModel::updateSearchQuery,
                     onNewConversation = viewModel::startNewConversation,
                     onSelectConversation = viewModel::selectConversation,
-                    onRenameRequest = { renameTarget = it },
-                    onDeleteRequest = { deleteTarget = it },
+                    onRenameRequest = { renameTargetId = it.id },
+                    onDeleteRequest = { deleteTargetId = it.id },
                     onSignInClick = onSignInWithGoogle,
                     onSignOutClick = onSignOut,
                     onOpenSettings = { showSettingsDialog = true },
@@ -241,6 +243,7 @@ fun QelionApp(
                 VerticalDivider(color = QelionSubtleDivider)
                 ChatWorkspace(
                     uiState = uiState,
+                    isSignedIn = currentUser != null,
                     bannerError = activeBannerError,
                     onDismissBannerError = {
                         onDismissAuthError()
@@ -250,6 +253,7 @@ fun QelionApp(
                     onOpenDrawer = {},
                     onNewConversation = viewModel::startNewConversation,
                     onInputChange = viewModel::updateInputText,
+                    onSelectReasoningLevel = viewModel::selectReasoningLevel,
                     onAttachClick = { documentPickerLauncher.launch(SUPPORTED_DOCUMENT_MIME_TYPES) },
                     onRemoveAttachment = viewModel::removeAttachedDocument,
                     onDismissDocumentError = viewModel::dismissDocumentError,
@@ -296,8 +300,8 @@ fun QelionApp(
                                 viewModel.selectConversation(id)
                                 scope.launch { drawerState.close() }
                             },
-                            onRenameRequest = { renameTarget = it },
-                            onDeleteRequest = { deleteTarget = it },
+                            onRenameRequest = { renameTargetId = it.id },
+                            onDeleteRequest = { deleteTargetId = it.id },
                             onSignInClick = {
                                 scope.launch { drawerState.close() }
                                 onSignInWithGoogle()
@@ -320,6 +324,7 @@ fun QelionApp(
             ) {
                 ChatWorkspace(
                     uiState = uiState,
+                    isSignedIn = currentUser != null,
                     bannerError = activeBannerError,
                     onDismissBannerError = {
                         onDismissAuthError()
@@ -329,6 +334,7 @@ fun QelionApp(
                     onOpenDrawer = { scope.launch { drawerState.open() } },
                     onNewConversation = viewModel::startNewConversation,
                     onInputChange = viewModel::updateInputText,
+                    onSelectReasoningLevel = viewModel::selectReasoningLevel,
                     onAttachClick = { documentPickerLauncher.launch(SUPPORTED_DOCUMENT_MIME_TYPES) },
                     onRemoveAttachment = viewModel::removeAttachedDocument,
                     onDismissDocumentError = viewModel::dismissDocumentError,
@@ -384,7 +390,11 @@ fun QelionApp(
     if (showDeleteCloudDataDialog) {
         DeleteCloudDataDialog(
             isDeleting = uiState.isDeletingCloudData,
-            onDismiss = { showDeleteCloudDataDialog = false },
+            errorMessage = uiState.syncError,
+            onDismiss = {
+                viewModel.dismissSyncError()
+                showDeleteCloudDataDialog = false
+            },
             onConfirm = {
                 viewModel.deleteAllCloudData {
                     showDeleteCloudDataDialog = false
@@ -397,10 +407,10 @@ fun QelionApp(
     renameTarget?.let { conv ->
         RenameConversationDialog(
             conversation = conv,
-            onDismiss = { renameTarget = null },
+            onDismiss = { renameTargetId = null },
             onConfirm = { newTitle ->
                 viewModel.renameConversation(conv.id, newTitle)
-                renameTarget = null
+                renameTargetId = null
             }
         )
     }
@@ -408,10 +418,10 @@ fun QelionApp(
     deleteTarget?.let { conv ->
         DeleteConversationDialog(
             conversation = conv,
-            onDismiss = { deleteTarget = null },
+            onDismiss = { deleteTargetId = null },
             onConfirm = {
                 viewModel.deleteConversation(conv.id)
-                deleteTarget = null
+                deleteTargetId = null
             }
         )
     }
@@ -438,12 +448,14 @@ fun QelionApp(
 @Composable
 private fun ChatWorkspace(
     uiState: ChatUiState,
+    isSignedIn: Boolean,
     bannerError: String?,
     onDismissBannerError: () -> Unit,
     showDrawerToggle: Boolean,
     onOpenDrawer: () -> Unit,
     onNewConversation: () -> Unit,
     onInputChange: (String) -> Unit,
+    onSelectReasoningLevel: (com.example.domain.model.ReasoningLevel) -> Unit,
     onAttachClick: () -> Unit,
     onRemoveAttachment: () -> Unit,
     onDismissDocumentError: () -> Unit,
@@ -479,15 +491,26 @@ private fun ChatWorkspace(
     }
 
     var previousMessageCount by remember { mutableIntStateOf(0) }
-    var previousConversationId by remember { mutableStateOf<String?>(null) }
+    var lastScrolledConversationId by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(uiState.activeConversationId, uiState.messages.size) {
+    LaunchedEffect(uiState.activeConversationId, uiState.messages.size, uiState.messages.firstOrNull()?.conversationId) {
+        val activeId = uiState.activeConversationId
         val totalItems = uiState.messages.size + if (uiState.isGenerating) 1 else 0
-        val conversationChanged = uiState.activeConversationId != previousConversationId
+        val loadedForActive = uiState.messages.isNotEmpty() &&
+            (activeId == null || uiState.messages.first().conversationId == activeId)
+
+        if (activeId != lastScrolledConversationId && totalItems == 0) {
+            previousMessageCount = 0
+            return@LaunchedEffect
+        }
+
+        val conversationChanged = activeId != lastScrolledConversationId && loadedForActive
         val messageAdded = uiState.messages.size > previousMessageCount
         val latestIsUser = uiState.messages.lastOrNull()?.role == MessageRole.USER
 
-        previousConversationId = uiState.activeConversationId
+        if (conversationChanged) {
+            lastScrolledConversationId = activeId
+        }
         previousMessageCount = uiState.messages.size
 
         if (totalItems > 0 && (conversationChanged || (messageAdded && (latestIsUser || isNearBottom)))) {
@@ -729,7 +752,10 @@ private fun ChatWorkspace(
                     documentError = uiState.documentError,
                     isGenerating = uiState.isGenerating,
                     isSending = uiState.isSending,
+                    selectedReasoningLevel = uiState.selectedReasoningLevel,
+                    isSignedIn = isSignedIn,
                     onInputTextChange = onInputChange,
+                    onSelectReasoningLevel = onSelectReasoningLevel,
                     onAttachClick = onAttachClick,
                     onRemoveAttachment = onRemoveAttachment,
                     onDismissDocumentError = onDismissDocumentError,

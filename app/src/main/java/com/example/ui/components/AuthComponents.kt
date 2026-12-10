@@ -35,6 +35,7 @@ import androidx.compose.material.icons.outlined.CloudSync
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Shield
+import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -464,6 +465,10 @@ fun AuthScreen(
                 AuthFeatureRow(
                     icon = Icons.Outlined.AutoAwesome,
                     text = stringResource(R.string.auth_feature_memory)
+                )
+                AuthFeatureRow(
+                    icon = Icons.Outlined.Tune,
+                    text = stringResource(R.string.auth_feature_models)
                 )
                 AuthFeatureRow(
                     icon = Icons.Outlined.Shield,

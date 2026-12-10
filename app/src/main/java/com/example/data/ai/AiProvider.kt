@@ -8,6 +8,7 @@ import com.example.data.memory.ContextTurn
 import com.example.data.memory.DefaultContextManager
 import com.example.data.memory.PromptSecurityFormatter
 import com.example.domain.model.MessageRole
+import com.example.domain.model.ReasoningLevel
 import com.example.domain.model.WebGroundingInfo
 import com.example.domain.model.WebGroundingSource
 import com.google.firebase.Firebase
@@ -63,7 +64,8 @@ data class AiStreamChunk(
 
 class AiProviderException(
     override val message: String,
-    cause: Throwable? = null
+    cause: Throwable? = null,
+    val isQuotaFailure: Boolean = false
 ) : Exception(message, cause)
 
 class CascadeFirstChunkTimeoutException(
@@ -74,12 +76,27 @@ interface AiProvider {
     val supportsWebSearch: Boolean
         get() = false
 
+    fun supportsWebSearch(reasoningLevel: ReasoningLevel): Boolean = supportsWebSearch
+
     fun streamReply(
         referenceContext: String?,
         history: List<ContextTurn>,
         userPrompt: String,
         includeDeveloperIntroQuestion: Boolean = false
     ): Flow<AiStreamEvent>
+
+    fun streamReply(
+        referenceContext: String?,
+        history: List<ContextTurn>,
+        userPrompt: String,
+        includeDeveloperIntroQuestion: Boolean = false,
+        reasoningLevel: ReasoningLevel
+    ): Flow<AiStreamEvent> = streamReply(
+        referenceContext = referenceContext,
+        history = history,
+        userPrompt = userPrompt,
+        includeDeveloperIntroQuestion = includeDeveloperIntroQuestion
+    )
 
     suspend fun summarizeConversation(
         existingSummary: String?,
@@ -688,6 +705,31 @@ class FirebaseGeminiAiProvider(
          *   and appends a conditional retry **without** `Tool.googleSearch()` executed only if
          *   that model's search-enabled call fails due to quota.
          */
+        fun specForReasoningLevel(
+            level: ReasoningLevel,
+            cascade: List<CascadeModelSpec> = MODEL_CASCADE
+        ): CascadeModelSpec? {
+            val targetModelId = when (level) {
+                ReasoningLevel.LOW -> "gemini-3.5-flash-lite"
+                ReasoningLevel.HIGH -> "gemini-3.8-flash"
+                ReasoningLevel.MAX -> "gemini-4-hydrogen"
+                ReasoningLevel.MEDIUM -> return null
+            }
+            return cascade.firstOrNull { it.apiModelId == targetModelId }
+        }
+
+        fun buildExecutionPlanForLevel(
+            level: ReasoningLevel,
+            explicitWebSearch: Boolean,
+            cascade: List<CascadeModelSpec> = MODEL_CASCADE
+        ): List<CascadeModelAttempt> {
+            val spec = specForReasoningLevel(level, cascade) ?: return emptyList()
+            return buildExecutionPlan(
+                explicitWebSearch = explicitWebSearch,
+                cascade = listOf(spec)
+            )
+        }
+
         fun buildExecutionPlan(
             explicitWebSearch: Boolean,
             cascade: List<CascadeModelSpec> = MODEL_CASCADE
@@ -806,6 +848,33 @@ class FirebaseGeminiAiProvider(
                 QUOTA_ERROR_PHRASES.any { phrase -> phrase in rawLower }
         }
 
+        private val HTTP_403_REGEX = Regex("\\b403\\b")
+        private val HTTP_503_REGEX = Regex("\\b503\\b")
+
+        internal suspend fun summarizeWithCascade(
+            modelIds: List<String>,
+            timeoutMs: Long,
+            generateForModel: suspend (String) -> String?,
+            onModelFailure: (String, Throwable) -> Unit = { _, _ -> }
+        ): String? {
+            for (modelId in modelIds) {
+                try {
+                    val summary = withTimeout(timeoutMs) {
+                        generateForModel(modelId)?.trim()?.takeIf { it.isNotEmpty() }
+                    }
+                    if (summary != null) return summary
+                } catch (e: TimeoutCancellationException) {
+                    currentCoroutineContext().ensureActive()
+                    onModelFailure(modelId, e)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    onModelFailure(modelId, e)
+                }
+            }
+            return null
+        }
+
         private val BASE_SYSTEM_INSTRUCTION = """
             Ești QELION, un asistent de Inteligență Artificială (IA) conversațional general, inteligent, precis și prietenos, dezvoltat de Vlad Vațel.
 
@@ -842,6 +911,9 @@ class FirebaseGeminiAiProvider(
 
     override val supportsWebSearch: Boolean
         get() = hasWebSearchCapableModels()
+
+    override fun supportsWebSearch(reasoningLevel: ReasoningLevel): Boolean =
+        specForReasoningLevel(reasoningLevel)?.supportsWebSearch == true
 
     private val defaultModelCache = ConcurrentHashMap<String, GenerativeModel>()
     private val summaryModelCache = ConcurrentHashMap<String, GenerativeModel>()
@@ -916,9 +988,48 @@ class FirebaseGeminiAiProvider(
         history: List<ContextTurn>,
         userPrompt: String,
         includeDeveloperIntroQuestion: Boolean
-    ): Flow<AiStreamEvent> = flow {
+    ): Flow<AiStreamEvent> {
         val explicitWebSearch = ThinkingStagePlanner.requiresExplicitWebSearch(userPrompt)
-        val plan = buildExecutionPlan(explicitWebSearch = explicitWebSearch)
+        return streamReplyWithPlan(
+            plan = buildExecutionPlan(explicitWebSearch = explicitWebSearch),
+            explicitWebSearch = explicitWebSearch,
+            referenceContext = referenceContext,
+            history = history,
+            userPrompt = userPrompt,
+            includeDeveloperIntroQuestion = includeDeveloperIntroQuestion
+        )
+    }
+
+    override fun streamReply(
+        referenceContext: String?,
+        history: List<ContextTurn>,
+        userPrompt: String,
+        includeDeveloperIntroQuestion: Boolean,
+        reasoningLevel: ReasoningLevel
+    ): Flow<AiStreamEvent> {
+        val explicitWebSearch = ThinkingStagePlanner.requiresExplicitWebSearch(userPrompt)
+        val plan = buildExecutionPlanForLevel(
+            level = reasoningLevel,
+            explicitWebSearch = explicitWebSearch
+        )
+        return streamReplyWithPlan(
+            plan = plan,
+            explicitWebSearch = explicitWebSearch,
+            referenceContext = referenceContext,
+            history = history,
+            userPrompt = userPrompt,
+            includeDeveloperIntroQuestion = includeDeveloperIntroQuestion
+        )
+    }
+
+    private fun streamReplyWithPlan(
+        plan: List<CascadeModelAttempt>,
+        explicitWebSearch: Boolean,
+        referenceContext: String?,
+        history: List<ContextTurn>,
+        userPrompt: String,
+        includeDeveloperIntroQuestion: Boolean
+    ): Flow<AiStreamEvent> = flow {
         if (plan.isEmpty()) {
             throw AiProviderException(context.getString(R.string.error_web_search_unavailable))
         }
@@ -999,7 +1110,11 @@ class FirebaseGeminiAiProvider(
                 TAG,
                 "AI generation failed across cascade (explicitWebSearch=$explicitWebSearch, ${LogRedactor.summarizeThrowable(e)})"
             )
-            throw AiProviderException(mapErrorMessage(e, explicitWebSearch = explicitWebSearch), e)
+            throw AiProviderException(
+                message = mapErrorMessage(e, explicitWebSearch = explicitWebSearch),
+                cause = e,
+                isQuotaFailure = isQuotaException(e)
+            )
         }
 
         if (result.fullText.isBlank()) {
@@ -1024,20 +1139,16 @@ class FirebaseGeminiAiProvider(
             existingSummary = existingSummary,
             messagesToSummarize = messagesToSummarize
         )
-        for (modelId in SUMMARY_MODEL_IDS) {
-            try {
-                val summary = withTimeout(SUMMARY_TIMEOUT_MS) {
-                    val response = getSummaryModel(modelId).generateContent(prompt)
-                    response.text?.trim()?.takeIf { it.isNotEmpty() }
-                }
-                if (summary != null) return summary
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
+        return summarizeWithCascade(
+            modelIds = SUMMARY_MODEL_IDS,
+            timeoutMs = SUMMARY_TIMEOUT_MS,
+            generateForModel = { modelId ->
+                getSummaryModel(modelId).generateContent(prompt).text
+            },
+            onModelFailure = { modelId, e ->
                 Log.w(TAG, "Background summarization failed on $modelId (${LogRedactor.summarizeThrowable(e)})")
             }
-        }
-        return null
+        )
     }
 
     private fun isCascadableFailure(e: Exception): Boolean {
@@ -1074,11 +1185,11 @@ class FirebaseGeminiAiProvider(
             } else {
                 context.getString(R.string.error_quota_exceeded)
             }
-            "app check" in raw || "403" in raw -> context.getString(R.string.error_app_check)
+            "app check" in raw || HTTP_403_REGEX.containsMatchIn(raw) -> context.getString(R.string.error_app_check)
             e is UnknownHostException || e is IOException || "network" in raw || "unable to resolve host" in raw ->
                 context.getString(R.string.error_network)
             explicitWebSearch -> context.getString(R.string.error_web_search_unavailable)
-            e is ServerException || "503" in raw || "overloaded" in raw || "unavailable" in raw || "high demand" in raw ->
+            e is ServerException || HTTP_503_REGEX.containsMatchIn(raw) || "overloaded" in raw || "unavailable" in raw || "high demand" in raw ->
                 context.getString(R.string.error_server_busy)
             else -> context.getString(R.string.error_generic)
         }

@@ -760,4 +760,40 @@ test("collectionGroup('messages') enforces owner-only list, supports orphan clea
   assert.equal(bobSnap.docs[0].id, "bob-orphan-1");
 });
 
+test("Owner can commit a 100-operation migration message batch under MAX_BATCH_OPS rules", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const now = new Date(Date.now() - 2000);
+  const convId = "conv-batch-100";
+  const convRef = aliceDb.collection("users").doc(ALICE_UID).collection("conversations").doc(convId);
+
+  await assertSucceeds(
+    convRef.set({
+      userId: ALICE_UID,
+      title: "Migrare lot 100",
+      clientCreatedAt: 1000,
+      clientUpdatedAt: 1000,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  const batch = aliceDb.batch();
+  for (let i = 0; i < 100; i++) {
+    const msgRef = convRef.collection("messages").doc(`migrated-msg-${i}`);
+    batch.set(msgRef, {
+      userId: ALICE_UID,
+      conversationId: convId,
+      role: i % 2 === 0 ? "USER" : "ASSISTANT",
+      content: `Mesaj migrat ${i}`,
+      clientCreatedAt: 2000 + i,
+      failed: false,
+      createdAt: now,
+      updatedAt: now,
+    });
+  }
+  await assertSucceeds(batch.commit());
+
+  const readBack = await assertSucceeds(convRef.collection("messages").get());
+  assert.equal(readBack.size, 100);
+});
 

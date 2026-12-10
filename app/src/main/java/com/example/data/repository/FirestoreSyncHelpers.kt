@@ -1,6 +1,8 @@
 package com.example.data.repository
 
+import com.example.core.text.safeTruncate
 import com.example.domain.model.ChatMessage
+import com.example.domain.model.MessageRole
 import com.example.ui.components.CloudSyncStatus
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
@@ -17,6 +19,7 @@ import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withTimeout
 import java.io.IOException
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -25,6 +28,95 @@ import java.util.concurrent.atomic.AtomicReference
  */
 val MESSAGE_DETERMINISTIC_COMPARATOR: Comparator<ChatMessage> =
     compareBy<ChatMessage> { it.createdAt }.thenBy { it.id }
+
+internal fun normalizeMemoryFactKey(rawKey: String): String =
+    rawKey.trim().safeTruncate(200)
+
+internal fun deterministicMemoryFactId(cleanKey: String): String =
+    "kf_${ReconciliationHash.sha256Hex(cleanKey.trim().lowercase(Locale.ROOT))}"
+
+internal data class MigrationLocalEligibility(
+    val eligible: Boolean,
+    val reason: String? = null
+)
+
+internal object CloudMigrationSafety {
+    const val MAX_BATCH_OPS = 100
+    const val MAX_BATCH_ESTIMATED_BYTES = 2 * 1024 * 1024 // 2 MiB (strictly below Firestore's 10 MiB limit)
+
+    fun <T> chunkByCountAndBytes(
+        items: List<T>,
+        maxOps: Int = MAX_BATCH_OPS,
+        maxBytes: Int = MAX_BATCH_ESTIMATED_BYTES,
+        estimateBytes: (T) -> Int
+    ): List<List<T>> {
+        require(maxOps in 1..450) { "maxOps must stay below Firestore's 500-op WriteBatch limit" }
+        require(maxBytes > 0) { "maxBytes must be positive" }
+        if (items.isEmpty()) return emptyList()
+        val batches = ArrayList<List<T>>()
+        var current = ArrayList<T>()
+        var currentBytes = 0
+        for (item in items) {
+            val itemBytes = estimateBytes(item).coerceAtLeast(1)
+            if (current.isNotEmpty() &&
+                (current.size >= maxOps || currentBytes + itemBytes > maxBytes)
+            ) {
+                batches.add(current)
+                current = ArrayList()
+                currentBytes = 0
+            }
+            current.add(item)
+            currentBytes += itemBytes
+        }
+        if (current.isNotEmpty()) {
+            batches.add(current)
+        }
+        return batches
+    }
+
+    fun checkConversationEligibility(title: String, summaryMemory: String?): MigrationLocalEligibility {
+        if (title.trim().length > 200) {
+            return MigrationLocalEligibility(false, "conversation_title_too_long")
+        }
+        if ((summaryMemory?.trim()?.length ?: 0) > 20_000) {
+            return MigrationLocalEligibility(false, "conversation_summary_too_long")
+        }
+        return MigrationLocalEligibility(true)
+    }
+
+    fun checkMessageEligibility(
+        role: String,
+        content: String,
+        attachmentName: String?,
+        attachmentContent: String?
+    ): MigrationLocalEligibility {
+        if (enumValues<MessageRole>().none { it.name == role }) {
+            return MigrationLocalEligibility(false, "unknown_message_role")
+        }
+        if (content.length > 250_000) {
+            return MigrationLocalEligibility(false, "message_content_too_long")
+        }
+        if ((attachmentName?.length ?: 0) > 300) {
+            return MigrationLocalEligibility(false, "attachment_name_too_long")
+        }
+        if ((attachmentContent?.length ?: 0) > 250_000) {
+            return MigrationLocalEligibility(false, "attachment_content_too_long")
+        }
+        return MigrationLocalEligibility(true)
+    }
+
+    fun checkMemoryFactEligibility(key: String, value: String): MigrationLocalEligibility {
+        val cleanKey = key.trim()
+        val cleanValue = value.trim()
+        if (cleanKey.isEmpty() || cleanValue.isEmpty()) {
+            return MigrationLocalEligibility(false, "empty_memory_fact_fields")
+        }
+        if (cleanKey.length > 200 || cleanValue.length > 4_000) {
+            return MigrationLocalEligibility(false, "memory_fact_too_long")
+        }
+        return MigrationLocalEligibility(true)
+    }
+}
 
 /**
  * Terminal or active lifecycle outcome for a single [CloudSyncStateTracker.WriteToken].
@@ -321,6 +413,31 @@ class CloudSyncStateTracker(
         if (expectedSessionId != activeSessionId) return 0
         val toRemove = pendingReconciliations.values
             .filter { it.sessionId == expectedSessionId && confirmedScope.supersedes(it.scope) }
+            .map { it.id }
+        if (toRemove.isEmpty()) return 0
+        toRemove.forEach { pendingReconciliations.remove(it) }
+        _hasPendingReconciliations.value = pendingReconciliations.isNotEmpty()
+        recomputeLocked()
+        toRemove.size
+    }
+
+    /**
+     * Clears only **older** pending requirements (`other.id < confirmedRequirement.id`) in the same
+     * session that are explicitly superseded by [confirmedRequirement.scope]. Newer pending
+     * requirements (`other.id > confirmedRequirement.id`) are NEVER cleared so an older reconciled
+     * operation cannot drop a newer pending edit on the same resource.
+     */
+    fun markOlderSupersededByRequirement(
+        confirmedRequirement: ReconciliationRequirement
+    ): Int = synchronized(lock) {
+        val expectedSessionId = confirmedRequirement.sessionId
+        if (expectedSessionId != activeSessionId) return 0
+        val toRemove = pendingReconciliations.values
+            .filter { other ->
+                other.sessionId == expectedSessionId &&
+                    other.id < confirmedRequirement.id &&
+                    confirmedRequirement.scope.supersedes(other.scope)
+            }
             .map { it.id }
         if (toRemove.isEmpty()) return 0
         toRemove.forEach { pendingReconciliations.remove(it) }
@@ -920,7 +1037,10 @@ object PaginatedCloudMigrationRunner {
         writeConversationBatch: suspend (List<Pair<String, C>>) -> Unit,
         writeMessageBatch: suspend (conversationId: String, List<Pair<String, M>>) -> Unit,
         writeFactBatch: suspend (List<Pair<String, F>>) -> Unit,
-        clearLocalStorage: suspend () -> Unit
+        clearLocalStorage: suspend () -> Unit,
+        chunkConversations: (List<Pair<String, C>>) -> List<List<Pair<String, C>>> = { it.chunked(batchSize) },
+        chunkMessages: (List<Pair<String, M>>) -> List<List<Pair<String, M>>> = { it.chunked(batchSize) },
+        chunkFacts: (List<Pair<String, F>>) -> List<List<Pair<String, F>>> = { it.chunked(batchSize) }
     ) {
         require(batchSize in 1..450) { "batchSize must stay below Firestore's 500-op WriteBatch limit" }
         if (conversations.isEmpty() && facts.isEmpty()) return
@@ -937,7 +1057,7 @@ object PaginatedCloudMigrationRunner {
             targetId !in existingConvIds
         }
 
-        for (chunk in missingConversations.chunked(batchSize)) {
+        for (chunk in chunkConversations(missingConversations)) {
             currentCoroutineContext().ensureActive()
             withTimeout(batchTimeoutMs) { writeConversationBatch(chunk) }
         }
@@ -958,7 +1078,7 @@ object PaginatedCloudMigrationRunner {
                 .map { msg -> targetMessageIdOf(msg) to msg }
                 .filter { (msgId, _) -> msgId !in existingMsgIds }
 
-            for (chunk in missingMessages.chunked(batchSize)) {
+            for (chunk in chunkMessages(missingMessages)) {
                 currentCoroutineContext().ensureActive()
                 withTimeout(batchTimeoutMs) { writeMessageBatch(targetConvId, chunk) }
             }
@@ -970,7 +1090,7 @@ object PaginatedCloudMigrationRunner {
                 .map { fact -> targetFactIdOf(fact) to fact }
                 .filter { (factId, _) -> factId !in existingFactIds }
 
-            for (chunk in missingFacts.chunked(batchSize)) {
+            for (chunk in chunkFacts(missingFacts)) {
                 currentCoroutineContext().ensureActive()
                 withTimeout(batchTimeoutMs) { writeFactBatch(chunk) }
             }

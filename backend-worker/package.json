@@ -1,0 +1,12 @@
+{
+  "name": "qelion-qwen-backend",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Cloudflare Workers Free backend for QELION Medium reasoning Qwen cascade",
+  "scripts": {
+    "test": "node --test test/worker.test.mjs",
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
+  }
+}

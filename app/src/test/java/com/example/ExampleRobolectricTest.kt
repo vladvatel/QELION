@@ -4,6 +4,8 @@ import android.app.Application
 import android.content.Context
 import android.net.Uri
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -28,6 +30,7 @@ import com.example.domain.model.ChatMessage
 import com.example.domain.model.Conversation
 import com.example.domain.model.DocumentFormat
 import com.example.domain.model.MemoryFact
+import com.example.domain.model.ReasoningLevel
 import com.example.ui.chat.ChatViewModel
 import com.example.ui.chat.QelionApp
 import com.example.ui.components.AccountStatusCard
@@ -35,6 +38,8 @@ import com.example.ui.components.AuthScreen
 import com.example.ui.components.AuthUserSummary
 import com.example.ui.components.CloudSyncStatus
 import com.example.ui.components.MarkdownText
+import com.example.ui.components.ReasoningLevelDialog
+import com.example.ui.components.ReasoningSelectorBar
 import com.example.ui.components.StreamingAssistantItem
 import com.example.ui.theme.QelionTheme
 import kotlinx.coroutines.flow.Flow
@@ -113,6 +118,10 @@ class ExampleRobolectricTest {
         assertEquals(
             "Memorie și documente salvate și sincronizate",
             context.getString(R.string.auth_feature_memory)
+        )
+        assertEquals(
+            "Acces la toate modelele QELION (în limitele planului)",
+            context.getString(R.string.auth_feature_models)
         )
         assertEquals(
             "Conectare securizată direct din aplicație",
@@ -547,6 +556,64 @@ class ExampleRobolectricTest {
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithTag("thinking_stage_banner").assertIsDisplayed()
         composeTestRule.onNodeWithText("Se caută pe web...").assertIsDisplayed()
+    }
+
+    @Test
+    fun `auth screen renders all 4 benefits and reasoning dialog locks Medium only for guests`() {
+        var guestSelected: ReasoningLevel? = null
+        var signedInSelected: ReasoningLevel? = null
+
+        composeTestRule.setContent {
+            QelionTheme {
+                androidx.compose.foundation.layout.Column {
+                    AuthScreen(
+                        isSigningIn = false,
+                        authError = null,
+                        onSignInClick = {},
+                        onContinueWithoutAccount = {}
+                    )
+                    ReasoningSelectorBar(
+                        selectedLevel = ReasoningLevel.MAX,
+                        isSignedIn = false,
+                        enabled = true,
+                        onSelectLevel = { guestSelected = it }
+                    )
+                }
+            }
+        }
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithText("Sincronizare a conversațiilor în timp real").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Memorie și documente salvate și sincronizate").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Acces la toate modelele QELION (în limitele planului)").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Conectare securizată direct din aplicație").assertIsDisplayed()
+
+        // Guest dialog shows all 4 levels, grays/disables Medium with yellow warning badge
+        composeTestRule.onNodeWithTag("reasoning_selector_trigger").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("reasoning_option_low").assertIsEnabled()
+        composeTestRule.onNodeWithTag("reasoning_option_medium").assertIsDisplayed().assertIsNotEnabled()
+        composeTestRule.onNodeWithTag("reasoning_option_medium_auth_warning").assertIsDisplayed()
+        composeTestRule.onNodeWithText("⚠ Necesită autentificare cu Google").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("reasoning_option_high").performClick()
+        composeTestRule.waitForIdle()
+        assertEquals(ReasoningLevel.HIGH, guestSelected)
+        assertNull(signedInSelected)
+
+        // Signed-in dialog enables Medium and clears guest warning
+        composeTestRule.setContent {
+            QelionTheme {
+                ReasoningLevelDialog(
+                    selectedLevel = ReasoningLevel.MAX,
+                    isSignedIn = true,
+                    onSelectLevel = { signedInSelected = it },
+                    onDismiss = {}
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("reasoning_option_medium").assertIsEnabled().performClick()
+        assertEquals(ReasoningLevel.MEDIUM, signedInSelected)
     }
 }
 

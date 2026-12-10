@@ -66,6 +66,12 @@ interface MemoryFactDao {
     @Query("SELECT * FROM memory_facts WHERE factKey = :factKey LIMIT 1")
     suspend fun getMemoryFactByKey(factKey: String): MemoryFactEntity?
 
+    @Query("SELECT * FROM memory_facts WHERE LOWER(TRIM(factKey)) = LOWER(TRIM(:factKey)) ORDER BY updatedAt DESC LIMIT 1")
+    suspend fun getMemoryFactByKeyIgnoreCase(factKey: String): MemoryFactEntity?
+
+    @Query("DELETE FROM memory_facts WHERE LOWER(TRIM(factKey)) = LOWER(TRIM(:factKey)) AND id != :keepId")
+    suspend fun deleteDuplicateMemoryFactsByKeyIgnoreCase(factKey: String, keepId: String)
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertMemoryFact(fact: MemoryFactEntity)
 

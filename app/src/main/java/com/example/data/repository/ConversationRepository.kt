@@ -119,7 +119,9 @@ class RoomConversationRepository(
         val cleanValue = value.trim()
         if (cleanKey.isEmpty() || cleanValue.isEmpty()) return@runRepositoryCatching
 
-        val existing = memoryFactDao.getMemoryFactByKey(cleanKey)
+        val existing = memoryFactDao.getMemoryFactByKeyIgnoreCase(cleanKey)
+            ?: memoryFactDao.getMemoryFactsSnapshot()
+                .firstOrNull { it.factKey.trim().equals(cleanKey, ignoreCase = true) }
         val entity = MemoryFactEntity(
             id = existing?.id ?: UUID.randomUUID().toString(),
             factKey = cleanKey,
@@ -128,6 +130,7 @@ class RoomConversationRepository(
             updatedAt = System.currentTimeMillis()
         )
         memoryFactDao.upsertMemoryFact(entity)
+        memoryFactDao.deleteDuplicateMemoryFactsByKeyIgnoreCase(cleanKey, entity.id)
     }
 
     override suspend fun deleteMemoryFact(factId: String): Result<Unit> = runRepositoryCatching {

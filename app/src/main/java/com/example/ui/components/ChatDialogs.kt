@@ -74,6 +74,7 @@ import com.example.ui.theme.QelionBlueContainer
 import com.example.ui.theme.QelionCharcoal
 import com.example.ui.theme.QelionCharcoalElevated
 import com.example.ui.theme.QelionCyanAccent
+import com.example.ui.theme.QelionErrorContainer
 import com.example.ui.theme.QelionErrorRed
 import com.example.ui.theme.QelionSubtleDivider
 import com.example.ui.theme.QelionSurfaceBorder
@@ -221,7 +222,7 @@ fun AboutMemoryDialog(
     activeConversationSummary: String?,
     canSummarizeActive: Boolean,
     isSummarizingMemory: Boolean,
-    onAddMemoryFact: (key: String, value: String) -> Unit,
+    onAddMemoryFact: (key: String, value: String, onSuccess: () -> Unit) -> Unit,
     onDeleteMemoryFact: (factId: String) -> Unit,
     onRefreshSummary: () -> Unit,
     onClearSummary: () -> Unit,
@@ -400,9 +401,10 @@ fun AboutMemoryDialog(
                     )
                     Button(
                         onClick = {
-                            onAddMemoryFact(factKey, factValue)
-                            factKey = ""
-                            factValue = ""
+                            onAddMemoryFact(factKey, factValue) {
+                                factKey = ""
+                                factValue = ""
+                            }
                         },
                         enabled = canSubmitFact,
                         colors = ButtonDefaults.buttonColors(
@@ -751,6 +753,7 @@ private fun DeveloperProfileLinkRow(
 @Composable
 fun DeleteCloudDataDialog(
     isDeleting: Boolean,
+    errorMessage: String? = null,
     onDismiss: () -> Unit,
     onConfirm: () -> Unit
 ) {
@@ -767,11 +770,27 @@ fun DeleteCloudDataDialog(
             )
         },
         text = {
-            Text(
-                text = stringResource(R.string.auth_delete_cloud_confirm_message),
-                style = MaterialTheme.typography.bodyMedium,
-                color = QelionTextSecondary
-            )
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = stringResource(R.string.auth_delete_cloud_confirm_message),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = QelionTextSecondary
+                )
+                if (!errorMessage.isNullOrBlank()) {
+                    Text(
+                        text = errorMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = QelionErrorRed,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(QelionErrorContainer.copy(alpha = 0.35f))
+                            .border(1.dp, QelionErrorRed.copy(alpha = 0.5f), RoundedCornerShape(10.dp))
+                            .padding(10.dp)
+                            .testTag("delete_cloud_data_error_text")
+                    )
+                }
+            }
         },
         confirmButton = {
             Button(

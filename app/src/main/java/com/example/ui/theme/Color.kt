@@ -25,6 +25,8 @@ val QelionTextTertiary = Color(0xFF64748B)
 // Semantic States
 val QelionErrorRed = Color(0xFFF87171)
 val QelionErrorContainer = Color(0xFF2D1418)
+val QelionWarningYellow = Color(0xFFFACC15)
+val QelionWarningContainer = Color(0xFF2E2509)
 val QelionSuccessGreen = Color(0xFF34D399)
 val QelionCodeBackground = Color(0xFF0D111A)
 val QelionUserBubble = Color(0xFF162238)

@@ -1062,6 +1062,35 @@ class AtomicFilePendingReconciliationStore(
         }
     }
 
+    override fun quarantineCorrupt(uid: String): Boolean {
+        if (uid.isBlank()) return false
+        return synchronized(lock) {
+            val stamp = System.currentTimeMillis()
+            val files = listOf(fileForUid(uid), backupFileForUid(uid), tempFileForUid(uid))
+            var movedAny = false
+            for (file in files) {
+                when (fileSystem.probe(file)) {
+                    FileProbeResult.ConfirmedAbsent -> Unit
+                    FileProbeResult.RegularFile -> {
+                        val dest = File(file.parentFile, "${file.name}.corrupt.$stamp")
+                        if (!fileSystem.rename(file, dest)) {
+                            return@synchronized false
+                        }
+                        movedAny = true
+                    }
+                    is FileProbeResult.Inaccessible,
+                    is FileProbeResult.IoError,
+                    FileProbeResult.Directory,
+                    FileProbeResult.OtherNonRegular -> return@synchronized false
+                }
+            }
+            if (movedAny) {
+                syncDirectory(directory)
+            }
+            true
+        }
+    }
+
     internal fun fileForUid(uid: String): File =
         File(directory, "$FILE_PREFIX${ReconciliationHash.sha256Hex(uid)}$FILE_SUFFIX")
 
@@ -1084,9 +1113,8 @@ class AtomicFilePendingReconciliationStore(
             return AtomicFileIo.ParseAttempt.Corrupt("missing_entries")
         }
         val scopes = ArrayList<CloudReconciliationScope>(dataLines.size)
-        for ((idx, line) in dataLines.withIndex()) {
-            val parsed = CloudReconciliationScope.deserialize(line)
-                ?: return AtomicFileIo.ParseAttempt.Corrupt("malformed_entry_line_${idx + 2}")
+        for (line in dataLines) {
+            val parsed = CloudReconciliationScope.deserialize(line) ?: continue
             scopes.add(parsed)
         }
         return AtomicFileIo.ParseAttempt.Parsed(scopes.distinct())
@@ -1148,6 +1176,10 @@ class MigratingPendingReconciliationStore(
                 migratedUids.add(uid)
             }
         }
+    }
+
+    override fun quarantineCorrupt(uid: String): Boolean = synchronized(lock) {
+        primary.quarantineCorrupt(uid)
     }
 }
 

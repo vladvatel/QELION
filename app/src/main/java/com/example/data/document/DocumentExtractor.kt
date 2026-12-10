@@ -5,6 +5,8 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.Log
 import com.example.R
+import com.example.core.text.safeSetLength
+import com.example.core.text.safeTruncate
 import com.example.domain.model.AttachedDocument
 import com.example.domain.model.DocumentFormat
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
@@ -23,6 +25,7 @@ import kotlinx.coroutines.withTimeout
 import org.xml.sax.Attributes
 import org.xml.sax.InputSource
 import org.xml.sax.SAXException
+import org.xml.sax.ext.LexicalHandler
 import org.xml.sax.helpers.DefaultHandler
 import java.io.BufferedInputStream
 import java.io.ByteArrayInputStream
@@ -30,12 +33,13 @@ import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.InputStreamReader
-import java.io.StringReader
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
+import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.TimeUnit
 import java.util.zip.ZipInputStream
 import javax.xml.parsers.SAXParserFactory
 
@@ -68,17 +72,31 @@ class PdfPageLimitExceededException(
     val maxPages: Int
 ) : IOException("PDF page limit exceeded: $pageCount > $maxPages")
 
+class DocumentExtractionTimeoutException(
+    message: String = "Document extraction exceeded wall-clock deadline"
+) : CancellationException(message)
+
 /**
  * Wraps an [InputStream] and enforces a strict byte read cap even when the provider does not
- * report [OpenableColumns.SIZE] (size == -1).
+ * report [OpenableColumns.SIZE] (size == -1), while checking cooperative cancellation.
  */
 class BoundedInputStream(
     delegate: InputStream,
-    private val maxBytes: Long
+    private val maxBytes: Long,
+    private val checkCancelled: () -> Unit = {}
 ) : FilterInputStream(delegate) {
     private var bytesRead: Long = 0L
+    private var lastCancelledCheckBytes: Long = 0L
+
+    private fun maybeCheckCancelled() {
+        if (bytesRead - lastCancelledCheckBytes >= 8192L || bytesRead == 0L) {
+            lastCancelledCheckBytes = bytesRead
+            checkCancelled()
+        }
+    }
 
     override fun read(): Int {
+        maybeCheckCancelled()
         val b = super.read()
         if (b != -1) {
             bytesRead++
@@ -90,6 +108,7 @@ class BoundedInputStream(
     }
 
     override fun read(b: ByteArray, off: Int, len: Int): Int {
+        checkCancelled()
         val count = super.read(b, off, len)
         if (count > 0) {
             bytesRead += count
@@ -153,19 +172,22 @@ object PlainTextBoundedReader {
 
     fun readBounded(
         inputStream: InputStream,
-        maxChars: Int = AndroidDocumentExtractor.MAX_EXTRACTED_CHARS
+        maxChars: Int = AndroidDocumentExtractor.MAX_EXTRACTED_CHARS,
+        checkCancelled: () -> Unit = {}
     ): Pair<String, Boolean> {
-        val result = readBoundedWithEncoding(inputStream, maxChars)
+        val result = readBoundedWithEncoding(inputStream, maxChars, checkCancelled)
         return result.text to result.wasTruncated
     }
 
     fun readBoundedWithEncoding(
         inputStream: InputStream,
-        maxChars: Int = AndroidDocumentExtractor.MAX_EXTRACTED_CHARS
+        maxChars: Int = AndroidDocumentExtractor.MAX_EXTRACTED_CHARS,
+        checkCancelled: () -> Unit = {}
     ): DecodedTextResult {
         if (maxChars <= 0) {
             return DecodedTextResult(text = "", wasTruncated = false, charsetName = StandardCharsets.UTF_8.name())
         }
+        checkCancelled()
         val buffered = BufferedInputStream(inputStream, STREAM_BUFFER_BYTES)
 
         // Step 1: Detect BOM (max 3 bytes) without consuming regular content.
@@ -187,7 +209,8 @@ object PlainTextBoundedReader {
                     stream = buffered,
                     charset = StandardCharsets.UTF_16LE,
                     strict = false,
-                    maxChars = maxChars
+                    maxChars = maxChars,
+                    checkCancelled = checkCancelled
                 )
                 return DecodedTextResult(text, truncated, StandardCharsets.UTF_16LE.name())
             }
@@ -196,7 +219,8 @@ object PlainTextBoundedReader {
                     stream = buffered,
                     charset = StandardCharsets.UTF_16BE,
                     strict = false,
-                    maxChars = maxChars
+                    maxChars = maxChars,
+                    checkCancelled = checkCancelled
                 )
                 return DecodedTextResult(text, truncated, StandardCharsets.UTF_16BE.name())
             }
@@ -219,7 +243,8 @@ object PlainTextBoundedReader {
                 stream = buffered,
                 charset = StandardCharsets.UTF_8,
                 strict = true,
-                maxChars = maxChars
+                maxChars = maxChars,
+                checkCancelled = checkCancelled
             )
             DecodedTextResult(text, truncated, StandardCharsets.UTF_8.name())
         } catch (_: CharacterCodingException) {
@@ -230,7 +255,8 @@ object PlainTextBoundedReader {
                 stream = buffered,
                 charset = fallbackCharset,
                 strict = false,
-                maxChars = maxChars
+                maxChars = maxChars,
+                checkCancelled = checkCancelled
             )
             DecodedTextResult(text, truncated, fallbackCharset.name())
         }
@@ -240,7 +266,8 @@ object PlainTextBoundedReader {
         stream: InputStream,
         charset: Charset,
         strict: Boolean,
-        maxChars: Int
+        maxChars: Int,
+        checkCancelled: () -> Unit = {}
     ): Pair<String, Boolean> {
         val decoder = charset.newDecoder()
         val action = if (strict) CodingErrorAction.REPORT else CodingErrorAction.REPLACE
@@ -255,6 +282,7 @@ object PlainTextBoundedReader {
         var truncated = false
 
         while (sb.length < targetLimit) {
+            checkCancelled()
             val read = reader.read(buffer)
             if (read == -1) break
             var start = 0
@@ -277,7 +305,7 @@ object PlainTextBoundedReader {
         }
         if (sb.length > maxChars) {
             truncated = true
-            sb.setLength(maxChars)
+            sb.safeSetLength(maxChars)
         }
         return sb.toString() to truncated
     }
@@ -332,19 +360,33 @@ class AndroidDocumentExtractor(
         // allocating formatted Android resources under low-memory pressure.
         val preAllocatedMemoryError = context.getString(R.string.error_doc_pdf_memory_limit, fileName)
 
+        val coroutineCtx = currentCoroutineContext()
+        val deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(EXTRACTION_TIMEOUT_MS)
+        val checkCancelled: () -> Unit = {
+            coroutineCtx.ensureActive()
+            if (System.nanoTime() - deadlineNanos >= 0L) {
+                throw DocumentExtractionTimeoutException()
+            }
+        }
+
         try {
             val (rawText, truncatedDuringRead) = withTimeout(EXTRACTION_TIMEOUT_MS) {
                 resolver.openInputStream(uri)?.use { rawStream ->
-                    BoundedInputStream(rawStream, MAX_FILE_SIZE_BYTES).use { boundedStream ->
+                    BoundedInputStream(rawStream, MAX_FILE_SIZE_BYTES, checkCancelled).use { boundedStream ->
                         when (format) {
                             DocumentFormat.TXT, DocumentFormat.MARKDOWN ->
-                                PlainTextBoundedReader.readBounded(boundedStream, MAX_EXTRACTED_CHARS)
+                                PlainTextBoundedReader.readBounded(
+                                    inputStream = boundedStream,
+                                    maxChars = MAX_EXTRACTED_CHARS,
+                                    checkCancelled = checkCancelled
+                                )
                             DocumentFormat.PDF ->
-                                extractPdfText(boundedStream)
+                                extractPdfText(boundedStream, checkCancelled)
                             DocumentFormat.DOCX ->
                                 DocxZipExtractor.extractTextWithMetadata(
                                     inputStream = boundedStream,
-                                    maxExtractedChars = MAX_EXTRACTED_CHARS
+                                    maxExtractedChars = MAX_EXTRACTED_CHARS,
+                                    checkCancelled = checkCancelled
                                 )
                         }
                     }
@@ -364,7 +406,7 @@ class AndroidDocumentExtractor(
 
             val wasTruncated = truncatedDuringRead || normalized.length > MAX_EXTRACTED_CHARS
             val finalContent = if (normalized.length > MAX_EXTRACTED_CHARS) {
-                normalized.take(MAX_EXTRACTED_CHARS)
+                normalized.safeTruncate(MAX_EXTRACTED_CHARS)
             } else {
                 normalized
             }
@@ -380,8 +422,14 @@ class AndroidDocumentExtractor(
                     wasTruncated = wasTruncated
                 )
             )
-        } catch (e: TimeoutCancellationException) {
-            currentCoroutineContext().ensureActive()
+        } catch (_: DocumentExtractionTimeoutException) {
+            coroutineCtx.ensureActive()
+            Log.w(TAG, "Document extraction exceeded cooperative deadline (format=${format.name})")
+            DocumentExtractionResult.Error(
+                context.getString(R.string.error_doc_timeout, fileName)
+            )
+        } catch (_: TimeoutCancellationException) {
+            coroutineCtx.ensureActive()
             Log.w(TAG, "Document extraction timed out (format=${format.name})")
             DocumentExtractionResult.Error(
                 context.getString(R.string.error_doc_timeout, fileName)
@@ -470,8 +518,10 @@ class AndroidDocumentExtractor(
         return (displayName?.takeIf { it.isNotBlank() } ?: fallbackName) to size
     }
 
-    private suspend fun extractPdfText(inputStream: InputStream): Pair<String, Boolean> {
-        val coroutineCtx = currentCoroutineContext()
+    private fun extractPdfText(
+        inputStream: InputStream,
+        checkCancelled: () -> Unit
+    ): Pair<String, Boolean> {
         val limits = PdfExtractionLimits(
             maxFileSizeBytes = MAX_FILE_SIZE_BYTES,
             maxExtractedChars = MAX_EXTRACTED_CHARS,
@@ -481,7 +531,7 @@ class AndroidDocumentExtractor(
             inputStream = inputStream,
             tempRootDir = context.cacheDir,
             limits = limits,
-            checkCancelled = { coroutineCtx.ensureActive() },
+            checkCancelled = checkCancelled,
             onBeforeOpen = {
                 pdfBoxInitializer.ensureInitialized {
                     PDFBoxResourceLoader.init(context.applicationContext)
@@ -563,11 +613,21 @@ private class ByteBudgetCounter(val maxTotalBytes: Long) {
 private class NonClosingZipEntryBoundedStream(
     delegate: InputStream,
     private val maxEntryBytes: Long,
-    private val totalCounter: ByteBudgetCounter
+    private val totalCounter: ByteBudgetCounter,
+    private val checkCancelled: () -> Unit = {}
 ) : FilterInputStream(delegate) {
     private var entryRead: Long = 0L
+    private var lastCancelledCheckBytes: Long = 0L
+
+    private fun maybeCheckCancelled() {
+        if (entryRead - lastCancelledCheckBytes >= 8192L || entryRead == 0L) {
+            lastCancelledCheckBytes = entryRead
+            checkCancelled()
+        }
+    }
 
     override fun read(): Int {
+        maybeCheckCancelled()
         val b = super.read()
         if (b != -1) {
             entryRead++
@@ -580,6 +640,7 @@ private class NonClosingZipEntryBoundedStream(
     }
 
     override fun read(b: ByteArray, off: Int, len: Int): Int {
+        checkCancelled()
         val count = super.read(b, off, len)
         if (count > 0) {
             entryRead += count
@@ -623,14 +684,16 @@ object DocxZipExtractor {
         maxEntries: Int = MAX_ZIP_ENTRIES,
         maxEntryBytes: Long = MAX_ENTRY_DECOMPRESSED_BYTES,
         maxTotalBytes: Long = MAX_TOTAL_DECOMPRESSED_BYTES,
-        maxExtractedChars: Int = AndroidDocumentExtractor.MAX_EXTRACTED_CHARS
+        maxExtractedChars: Int = AndroidDocumentExtractor.MAX_EXTRACTED_CHARS,
+        checkCancelled: () -> Unit = {}
     ): String {
         return extractTextWithMetadata(
             inputStream = inputStream,
             maxEntries = maxEntries,
             maxEntryBytes = maxEntryBytes,
             maxTotalBytes = maxTotalBytes,
-            maxExtractedChars = maxExtractedChars
+            maxExtractedChars = maxExtractedChars,
+            checkCancelled = checkCancelled
         ).first
     }
 
@@ -639,7 +702,8 @@ object DocxZipExtractor {
         maxEntries: Int = MAX_ZIP_ENTRIES,
         maxEntryBytes: Long = MAX_ENTRY_DECOMPRESSED_BYTES,
         maxTotalBytes: Long = MAX_TOTAL_DECOMPRESSED_BYTES,
-        maxExtractedChars: Int = AndroidDocumentExtractor.MAX_EXTRACTED_CHARS
+        maxExtractedChars: Int = AndroidDocumentExtractor.MAX_EXTRACTED_CHARS,
+        checkCancelled: () -> Unit = {}
     ): Pair<String, Boolean> {
         val headers = mutableListOf<Pair<String, String>>()
         var documentBody: String? = null
@@ -654,6 +718,7 @@ object DocxZipExtractor {
         ZipInputStream(inputStream).use { zip ->
             var entry = zip.nextEntry
             while (entry != null) {
+                checkCancelled()
                 entryCount++
                 if (entryCount > maxEntries) {
                     throw ZipLimitExceededException(ZipLimitReason.TOO_MANY_ENTRIES, maxEntries.toLong())
@@ -679,11 +744,13 @@ object DocxZipExtractor {
                     val boundedEntryStream = NonClosingZipEntryBoundedStream(
                         delegate = zip,
                         maxEntryBytes = maxEntryBytes,
-                        totalCounter = xmlByteBudget
+                        totalCounter = xmlByteBudget,
+                        checkCancelled = checkCancelled
                     )
                     val (parsed, entryTruncated) = DocxXmlParser.extractTextFromXmlStream(
                         inputStream = boundedEntryStream,
-                        maxChars = remainingChars
+                        maxChars = remainingChars,
+                        checkCancelled = checkCancelled
                     )
                     if (parsed.isNotBlank()) {
                         totalCharsCollected += parsed.length
@@ -696,11 +763,11 @@ object DocxZipExtractor {
                     if (entryTruncated || totalCharsCollected > maxExtractedChars) {
                         anyTruncated = true
                         // Drain remaining bytes only within safety cap to avoid hanging on a bomb.
-                        drainBounded(boundedEntryStream, skipBuffer)
+                        drainBounded(boundedEntryStream, skipBuffer, checkCancelled)
                         break
                     }
                     // Ensure any trailing XML bytes inside this entry are accounted for in the budget.
-                    drainBounded(boundedEntryStream, skipBuffer)
+                    drainBounded(boundedEntryStream, skipBuffer, checkCancelled)
                 } else if (!entry.isDirectory) {
                     if (declaredSize > totalArchiveSkipBudget.maxTotalBytes) {
                         throw ZipLimitExceededException(
@@ -709,6 +776,7 @@ object DocxZipExtractor {
                         )
                     }
                     while (true) {
+                        checkCancelled()
                         val read = zip.read(skipBuffer)
                         if (read == -1) break
                         totalArchiveSkipBudget.record(read)
@@ -727,49 +795,219 @@ object DocxZipExtractor {
         }
         val combined = orderedParts.joinToString("\n\n")
         return if (combined.length > maxExtractedChars) {
-            combined.take(maxExtractedChars) to true
+            combined.safeTruncate(maxExtractedChars) to true
         } else {
             combined to anyTruncated
         }
     }
 
-    private fun drainBounded(stream: InputStream, buffer: ByteArray) {
-        while (stream.read(buffer) != -1) {
-            // Bounded stream enforces per-entry and cumulative byte caps automatically.
+    private fun drainBounded(
+        stream: InputStream,
+        buffer: ByteArray,
+        checkCancelled: () -> Unit = {}
+    ) {
+        while (true) {
+            checkCancelled()
+            if (stream.read(buffer) == -1) break
         }
     }
 }
 
 private class CharLimitReachedSaxException : SAXException("Character limit reached")
 
+internal class ForbiddenXmlDeclarationException(
+    message: String
+) : IOException(message)
+
+/**
+ * Streaming filter that enforces fail-closed rejection of `<!DOCTYPE` and `<!ENTITY` declarations
+ * before the underlying XML parser processes DTDs — even on parsers that ignore
+ * `http://apache.org/xml/features/disallow-doctype-decl` (such as Android Expat).
+ *
+ * Ignores `0x00` bytes so UTF-16 LE / BE and UTF-8 / single-byte encodings are handled uniformly
+ * while still allowing XML comments (`<!-- ... -->`) and CDATA sections (`<![CDATA[ ... ]]>`).
+ */
+internal class XmlDoctypeRejectingInputStream(
+    delegate: InputStream
+) : FilterInputStream(delegate) {
+    private enum class ScanState {
+        NORMAL,
+        AFTER_LT,
+        IN_BANG,
+        IN_COMMENT,
+        IN_CDATA
+    }
+
+    private var state = ScanState.NORMAL
+    private val bangToken = StringBuilder(16)
+    private var endSeqMatch = 0
+
+    override fun read(): Int {
+        val b = super.read()
+        if (b != -1) {
+            inspectByte(b)
+        }
+        return b
+    }
+
+    override fun read(b: ByteArray, off: Int, len: Int): Int {
+        val count = super.read(b, off, len)
+        for (i in 0 until count) {
+            inspectByte(b[off + i].toInt() and 0xFF)
+        }
+        return count
+    }
+
+    private fun inspectByte(byteVal: Int) {
+        if (byteVal == 0) return
+        val ch = (byteVal and 0x7F).toChar()
+        when (state) {
+            ScanState.NORMAL -> {
+                if (byteVal == '<'.code) {
+                    state = ScanState.AFTER_LT
+                }
+            }
+            ScanState.AFTER_LT -> {
+                state = if (byteVal == '!'.code) {
+                    bangToken.setLength(0)
+                    ScanState.IN_BANG
+                } else if (byteVal == '<'.code) {
+                    ScanState.AFTER_LT
+                } else {
+                    ScanState.NORMAL
+                }
+            }
+            ScanState.IN_BANG -> {
+                if (byteVal == '>'.code) {
+                    state = ScanState.NORMAL
+                    return
+                }
+                if (bangToken.length < 16) {
+                    bangToken.append(ch)
+                }
+                val tokenStr = bangToken.toString()
+                val upperToken = tokenStr.uppercase(Locale.ROOT)
+                when {
+                    tokenStr == "--" -> {
+                        state = ScanState.IN_COMMENT
+                        endSeqMatch = 0
+                    }
+                    upperToken == "[CDATA[" -> {
+                        state = ScanState.IN_CDATA
+                        endSeqMatch = 0
+                    }
+                    upperToken.startsWith("DOCTYPE") || upperToken.startsWith("ENTITY") -> {
+                        throw ForbiddenXmlDeclarationException(
+                            "Forbidden XML DTD/ENTITY declaration encountered"
+                        )
+                    }
+                    tokenStr.length >= 16 -> {
+                        state = ScanState.NORMAL
+                    }
+                }
+            }
+            ScanState.IN_COMMENT -> {
+                endSeqMatch = when {
+                    byteVal == '-'.code -> (endSeqMatch + 1).coerceAtMost(2)
+                    byteVal == '>'.code && endSeqMatch >= 2 -> {
+                        state = ScanState.NORMAL
+                        0
+                    }
+                    else -> 0
+                }
+            }
+            ScanState.IN_CDATA -> {
+                endSeqMatch = when {
+                    byteVal == ']'.code -> (endSeqMatch + 1).coerceAtMost(2)
+                    byteVal == '>'.code && endSeqMatch >= 2 -> {
+                        state = ScanState.NORMAL
+                        0
+                    }
+                    else -> 0
+                }
+            }
+        }
+    }
+}
+
 object DocxXmlParser {
 
     fun extractTextFromXml(
         xmlBytes: ByteArray,
-        maxChars: Int = AndroidDocumentExtractor.MAX_EXTRACTED_CHARS
+        maxChars: Int = AndroidDocumentExtractor.MAX_EXTRACTED_CHARS,
+        checkCancelled: () -> Unit = {}
     ): String {
-        return extractTextFromXmlStream(ByteArrayInputStream(xmlBytes), maxChars).first
+        return extractTextFromXmlStream(ByteArrayInputStream(xmlBytes), maxChars, checkCancelled).first
     }
 
+    private data class TableCellState(
+        var pendingCellSeparator: Boolean,
+        var hasContent: Boolean = false,
+        var hasClosedParagraph: Boolean = false
+    )
+
     /**
-     * Streams WordprocessingML XML via a hardened [SAXParserFactory] (external entities and DTDs
-     * disabled) and stops immediately once [maxChars] is reached.
+     * Streams WordprocessingML XML via a fail-closed [SAXParserFactory] (blocking external entities,
+     * DTDs, and `<!DOCTYPE`/`<!ENTITY` declarations across all Android/JVM SAX implementations) and
+     * stops immediately once [maxChars] or cooperative cancellation is reached.
      */
     fun extractTextFromXmlStream(
         inputStream: InputStream,
-        maxChars: Int = AndroidDocumentExtractor.MAX_EXTRACTED_CHARS
+        maxChars: Int = AndroidDocumentExtractor.MAX_EXTRACTED_CHARS,
+        checkCancelled: () -> Unit = {}
     ): Pair<String, Boolean> {
+        checkCancelled()
         val factory = createHardenedSaxFactory()
         val parser = factory.newSAXParser()
         val sb = StringBuilder(minOf(maxChars, 8192))
         var truncated = false
         val captureLimit = maxChars + 1
 
+        val lexicalHandler = object : LexicalHandler {
+            override fun startDTD(name: String?, publicId: String?, systemId: String?) {
+                throw SAXException("DOCTYPE declarations are forbidden")
+            }
+            override fun endDTD() = Unit
+            override fun startEntity(name: String?) = Unit
+            override fun endEntity(name: String?) = Unit
+            override fun startCDATA() = Unit
+            override fun endCDATA() = Unit
+            override fun comment(ch: CharArray?, start: Int, length: Int) = Unit
+        }
+        runCatching {
+            parser.setProperty("http://xml.org/sax/properties/lexical-handler", lexicalHandler)
+        }
+
         val handler = object : DefaultHandler() {
             private var insideTextTag = false
+            private var pPrDepth = 0
+            private var fallbackDepth = 0
+            private val rowHasNonEmptyCellStack = ArrayDeque<Boolean>()
+            private val cellStack = ArrayDeque<TableCellState>()
+            private var eventCounter = 0
+
+            private fun tickCancellation() {
+                eventCounter += 1
+                if ((eventCounter and 63) == 0 || eventCounter == 1) {
+                    checkCancelled()
+                }
+            }
 
             override fun resolveEntity(publicId: String?, systemId: String?): InputSource {
-                return InputSource(StringReader(""))
+                throw SAXException("External XML entities are forbidden")
+            }
+
+            override fun notationDecl(name: String?, publicId: String?, systemId: String?) {
+                throw SAXException("DTD notation declarations are forbidden")
+            }
+
+            override fun unparsedEntityDecl(
+                name: String?,
+                publicId: String?,
+                systemId: String?,
+                notationName: String?
+            ) {
+                throw SAXException("Unparsed XML entity declarations are forbidden")
             }
 
             override fun startElement(
@@ -778,16 +1016,34 @@ object DocxXmlParser {
                 qName: String?,
                 attributes: Attributes?
             ) {
+                tickCancellation()
                 val tag = (qName?.takeIf { it.isNotEmpty() } ?: localName.orEmpty()).substringAfter(':')
                 when (tag) {
-                    "t" -> insideTextTag = true
-                    "tab" -> appendChar('\t')
-                    "br", "cr" -> appendChar('\n')
+                    "Fallback" -> fallbackDepth += 1
+                    "pPr" -> if (fallbackDepth == 0) pPrDepth += 1
+                    "t" -> if (fallbackDepth == 0) insideTextTag = true
+                    "tab" -> if (fallbackDepth == 0 && pPrDepth == 0) {
+                        prepareCellPrefixIfNeeded()
+                        appendChar('\t')
+                    }
+                    "br", "cr" -> if (fallbackDepth == 0) {
+                        prepareCellPrefixIfNeeded()
+                        appendChar('\n')
+                    }
+                    "tr" -> if (fallbackDepth == 0) {
+                        rowHasNonEmptyCellStack.addLast(false)
+                    }
+                    "tc" -> if (fallbackDepth == 0) {
+                        val needSeparator = rowHasNonEmptyCellStack.lastOrNull() == true
+                        cellStack.addLast(TableCellState(pendingCellSeparator = needSeparator))
+                    }
                 }
             }
 
             override fun characters(ch: CharArray, start: Int, length: Int) {
-                if (!insideTextTag || length <= 0) return
+                checkCancelled()
+                if (fallbackDepth > 0 || !insideTextTag || length <= 0) return
+                prepareCellPrefixIfNeeded()
                 val remaining = captureLimit - sb.length
                 if (remaining <= 0) {
                     truncated = true
@@ -805,23 +1061,60 @@ object DocxXmlParser {
             }
 
             override fun endElement(uri: String?, localName: String?, qName: String?) {
+                tickCancellation()
                 val tag = (qName?.takeIf { it.isNotEmpty() } ?: localName.orEmpty()).substringAfter(':')
                 when (tag) {
+                    "Fallback" -> if (fallbackDepth > 0) fallbackDepth -= 1
+                    "pPr" -> if (fallbackDepth == 0 && pPrDepth > 0) pPrDepth -= 1
                     "t" -> insideTextTag = false
-                    "p" -> {
-                        if (sb.isNotEmpty() && sb.last() != '\n') {
+                    "p" -> if (fallbackDepth == 0) {
+                        val activeCell = cellStack.lastOrNull()
+                        if (activeCell != null) {
+                            if (activeCell.hasContent) {
+                                activeCell.hasClosedParagraph = true
+                            }
+                        } else if (sb.isNotEmpty() && sb.last() != '\n') {
                             appendChar('\n')
                         }
                     }
-                    "tc" -> {
-                        if (sb.isNotEmpty() && sb.last() != '\n' && sb.last() != '\t') {
-                            appendString(" | ")
+                    "tc" -> if (fallbackDepth == 0) {
+                        val completedCell = cellStack.removeLastOrNull()
+                        if (completedCell != null && completedCell.hasContent &&
+                            rowHasNonEmptyCellStack.isNotEmpty()
+                        ) {
+                            rowHasNonEmptyCellStack[rowHasNonEmptyCellStack.lastIndex] = true
+                        }
+                    }
+                    "tr" -> if (fallbackDepth == 0) {
+                        val rowHadContent = rowHasNonEmptyCellStack.removeLastOrNull() == true
+                        if (rowHadContent) {
+                            val outerCell = cellStack.lastOrNull()
+                            if (outerCell != null) {
+                                outerCell.hasClosedParagraph = true
+                            } else if (sb.isNotEmpty() && sb.last() != '\n') {
+                                appendChar('\n')
+                            }
                         }
                     }
                 }
             }
 
-            private fun appendChar(c: Char) {
+            private fun prepareCellPrefixIfNeeded() {
+                val cell = cellStack.lastOrNull() ?: return
+                if (cell.pendingCellSeparator) {
+                    cell.pendingCellSeparator = false
+                    cell.hasContent = true
+                    appendRawString(" | ")
+                } else if (cell.hasClosedParagraph) {
+                    cell.hasClosedParagraph = false
+                    cell.hasContent = true
+                    appendRawChar('\n')
+                } else {
+                    cell.hasContent = true
+                }
+            }
+
+            private fun appendRawChar(c: Char) {
                 if (sb.length >= captureLimit) {
                     truncated = true
                     throw CharLimitReachedSaxException()
@@ -833,25 +1126,35 @@ object DocxXmlParser {
                 }
             }
 
-            private fun appendString(s: String) {
+            private fun appendRawString(s: String) {
                 for (c in s) {
-                    appendChar(c)
+                    appendRawChar(c)
                 }
+            }
+
+            private fun appendChar(c: Char) {
+                appendRawChar(c)
             }
         }
 
         try {
-            val source = InputSource(inputStream).apply {
-                encoding = "UTF-8"
-            }
+            val shieldedStream = XmlDoctypeRejectingInputStream(inputStream)
+            val source = InputSource(shieldedStream)
             parser.parse(source, handler)
         } catch (_: CharLimitReachedSaxException) {
             truncated = true
+        } catch (e: ForbiddenXmlDeclarationException) {
+            throw SAXException(e.message, e)
+        } catch (e: SAXException) {
+            val cancellation = (e.exception as? CancellationException)
+                ?: (e.cause as? CancellationException)
+            if (cancellation != null) throw cancellation
+            throw e
         }
 
         if (sb.length > maxChars) {
             truncated = true
-            sb.setLength(maxChars)
+            sb.safeSetLength(maxChars)
         }
         return sb.toString().trim() to truncated
     }
@@ -860,11 +1163,19 @@ object DocxXmlParser {
         return SAXParserFactory.newInstance().apply {
             isNamespaceAware = false
             isValidating = false
-            runCatching { setFeature("http://apache.org/xml/features/disallow-doctype-decl", true) }
-            runCatching { setFeature("http://xml.org/sax/features/external-general-entities", false) }
-            runCatching { setFeature("http://xml.org/sax/features/external-parameter-entities", false) }
-            runCatching { setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false) }
+            setFeatureIfSupported("http://apache.org/xml/features/disallow-doctype-decl", true)
+            setFeatureIfSupported("http://xml.org/sax/features/external-general-entities", false)
+            setFeatureIfSupported("http://xml.org/sax/features/external-parameter-entities", false)
+            setFeatureIfSupported("http://apache.org/xml/features/nonvalidating/load-external-dtd", false)
             runCatching { isXIncludeAware = false }
+        }
+    }
+
+    private fun SAXParserFactory.setFeatureIfSupported(feature: String, value: Boolean) {
+        try {
+            setFeature(feature, value)
+        } catch (_: Exception) {
+            // Secondary parser-specific features are reinforced by XmlDoctypeRejectingInputStream + LexicalHandler.
         }
     }
 }

@@ -171,7 +171,9 @@ sealed interface CloudReconciliationScope {
             get() = ReconciliationResumePolicy.VERIFY_ONLY_REQUIRES_SOURCE_PAYLOAD
 
         override fun supersedes(older: CloudReconciliationScope): Boolean =
-            older is RenameConversation && older.conversationId == conversationId
+            older is RenameConversation &&
+                older.conversationId == conversationId &&
+                expectedClientUpdatedAt >= older.expectedClientUpdatedAt
 
         override fun serialize(): String =
             "$FORMAT_VERSION|$TYPE_RENAME_CONV|${encode(conversationId)}|$expectedTitleHash|$expectedClientUpdatedAt"
@@ -199,10 +201,14 @@ sealed interface CloudReconciliationScope {
         override val resumePolicy: ReconciliationResumePolicy
             get() = ReconciliationResumePolicy.VERIFY_ONLY_REQUIRES_SOURCE_PAYLOAD
 
-        override fun supersedes(older: CloudReconciliationScope): Boolean =
-            (older is SaveMessage || older is DeleteMessage) &&
-                older.conversationIdOrNull() == conversationId &&
-                older.messageIdOrNull() == messageId
+        override fun supersedes(older: CloudReconciliationScope): Boolean = when (older) {
+            is SaveMessage -> older.conversationId == conversationId &&
+                older.messageId == messageId &&
+                expectedClientCreatedAt >= older.expectedClientCreatedAt
+            is DeleteMessage -> older.conversationId == conversationId &&
+                older.messageId == messageId
+            else -> false
+        }
 
         override fun serialize(): String =
             "$FORMAT_VERSION|$TYPE_SAVE_MSG|${encode(conversationId)}|${encode(messageId)}|$expectedClientCreatedAt"
@@ -233,9 +239,12 @@ sealed interface CloudReconciliationScope {
         override val resumePolicy: ReconciliationResumePolicy
             get() = ReconciliationResumePolicy.VERIFY_ONLY_REQUIRES_SOURCE_PAYLOAD
 
-        override fun supersedes(older: CloudReconciliationScope): Boolean =
-            (older is SaveMemoryFact || older is DeleteMemoryFact) &&
-                older.factIdOrNull() == factId
+        override fun supersedes(older: CloudReconciliationScope): Boolean = when (older) {
+            is SaveMemoryFact -> older.factId == factId &&
+                expectedClientUpdatedAt >= older.expectedClientUpdatedAt
+            is DeleteMemoryFact -> older.factId == factId
+            else -> false
+        }
 
         override fun serialize(): String =
             "$FORMAT_VERSION|$TYPE_SAVE_FACT|${encode(factId)}|$expectedKeyHash|$expectedValueHash|$expectedClientUpdatedAt"
@@ -466,6 +475,7 @@ interface PendingReconciliationStore {
     fun loadScopes(uid: String): List<CloudReconciliationScope>
     fun saveScopes(uid: String, scopes: List<CloudReconciliationScope>)
     fun clear(uid: String)
+    fun quarantineCorrupt(uid: String): Boolean = false
 }
 
 /**
@@ -628,6 +638,17 @@ class PendingReconciliationJournal(
             .toSet()
         val loaded = try {
             backingStore.loadScopes(uid)
+        } catch (e: SyncPersistenceCorruptException) {
+            val quarantined = runCatching { backingStore.quarantineCorrupt(uid) }.getOrDefault(false)
+            if (quarantined) {
+                unreadableUids.remove(uid)
+                tracker.onJournalRecovered(uid)
+                emptyList()
+            } else {
+                unreadableUids[uid] = e
+                tracker.onJournalReadFailure(uid)
+                throw e
+            }
         } catch (t: Throwable) {
             unreadableUids[uid] = t
             tracker.onJournalReadFailure(uid)
@@ -1235,7 +1256,10 @@ object CloudOperationReconciler {
         canResumeUnmappedIds: Boolean = false,
         clearLocalStorage: suspend () -> Unit,
         timeoutMs: Long = DEFAULT_VERIFY_TIMEOUT_MS,
-        isSessionActive: () -> Boolean
+        isSessionActive: () -> Boolean,
+        validateLocalIntegrity: suspend () -> Boolean = { true },
+        verifyServerContentMatches: suspend () -> Boolean = { true },
+        verifyNoLocalMutationsSinceSnapshot: suspend () -> Boolean = { true }
     ): ReconciliationOutcome = guardVerification(isSessionActive) {
         val initialCheck = verifyAllLocalRecordsOnServer(
             profileExistsOnServer = profileExistsOnServer,
@@ -1250,6 +1274,9 @@ object CloudOperationReconciler {
             fetchServerConversationIds = fetchServerConversationIds,
             fetchServerMessageIds = fetchServerMessageIds,
             fetchServerFactIds = fetchServerFactIds,
+            validateLocalIntegrity = validateLocalIntegrity,
+            verifyServerContentMatches = verifyServerContentMatches,
+            verifyNoLocalMutationsSinceSnapshot = verifyNoLocalMutationsSinceSnapshot,
             timeoutMs = timeoutMs,
             isSessionActive = isSessionActive,
             resumeAttempted = false
@@ -1280,6 +1307,9 @@ object CloudOperationReconciler {
                         fetchServerConversationIds = fetchServerConversationIds,
                         fetchServerMessageIds = fetchServerMessageIds,
                         fetchServerFactIds = fetchServerFactIds,
+                        validateLocalIntegrity = validateLocalIntegrity,
+                        verifyServerContentMatches = verifyServerContentMatches,
+                        verifyNoLocalMutationsSinceSnapshot = verifyNoLocalMutationsSinceSnapshot,
                         timeoutMs = timeoutMs,
                         isSessionActive = isSessionActive,
                         resumeAttempted = true
@@ -1329,6 +1359,9 @@ object CloudOperationReconciler {
         fetchServerConversationIds: suspend () -> Set<String>,
         fetchServerMessageIds: suspend (conversationId: String) -> Set<String>,
         fetchServerFactIds: suspend () -> Set<String>,
+        validateLocalIntegrity: suspend () -> Boolean,
+        verifyServerContentMatches: suspend () -> Boolean,
+        verifyNoLocalMutationsSinceSnapshot: suspend () -> Boolean,
         timeoutMs: Long,
         isSessionActive: () -> Boolean,
         resumeAttempted: Boolean
@@ -1350,6 +1383,16 @@ object CloudOperationReconciler {
 
         if (localConversations.isEmpty() && localFacts.isEmpty()) {
             return MigrationVerifyState.AllConfirmed(hasLocalDataToClear = false)
+        }
+
+        val integrityValid = runStep(timeoutMs, isSessionActive, validateLocalIntegrity)
+            ?: return MigrationVerifyState.StaleSession
+        if (!integrityValid) {
+            return MigrationVerifyState.Missing(
+                reason = "local_records_require_preservation",
+                canResume = false,
+                resumeAttempted = resumeAttempted
+            )
         }
 
         if (localConversations.isNotEmpty()) {
@@ -1425,6 +1468,26 @@ object CloudOperationReconciler {
                     resumeAttempted = resumeAttempted
                 )
             }
+        }
+
+        val contentMatches = runStep(timeoutMs, isSessionActive, verifyServerContentMatches)
+            ?: return MigrationVerifyState.StaleSession
+        if (!contentMatches) {
+            return MigrationVerifyState.Missing(
+                reason = "server_content_mismatch",
+                canResume = false,
+                resumeAttempted = resumeAttempted
+            )
+        }
+
+        val noLocalMutations = runStep(timeoutMs, isSessionActive, verifyNoLocalMutationsSinceSnapshot)
+            ?: return MigrationVerifyState.StaleSession
+        if (!noLocalMutations) {
+            return MigrationVerifyState.Missing(
+                reason = "local_storage_mutated_during_migration",
+                canResume = !resumeAttempted,
+                resumeAttempted = resumeAttempted
+            )
         }
 
         return MigrationVerifyState.AllConfirmed(hasLocalDataToClear = true)
@@ -1510,6 +1573,7 @@ object CloudOperationReconciler {
             if (!removed) {
                 return ReconciliationOutcome.StaleSession
             }
+            tracker.markOlderSupersededByRequirement(requirement)
             onReconciled(requirement)
         }
         return outcome

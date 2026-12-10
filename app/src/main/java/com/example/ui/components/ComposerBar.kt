@@ -44,6 +44,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.domain.model.AttachedDocument
+import com.example.domain.model.ReasoningLevel
 import com.example.ui.theme.QelionBlue
 import com.example.ui.theme.QelionBlueBright
 import com.example.ui.theme.QelionBlueContainer
@@ -70,7 +71,10 @@ fun ComposerBar(
     onSendClick: () -> Unit,
     onStopClick: () -> Unit,
     modifier: Modifier = Modifier,
-    isSending: Boolean = false
+    isSending: Boolean = false,
+    selectedReasoningLevel: ReasoningLevel = ReasoningLevel.DEFAULT,
+    isSignedIn: Boolean = false,
+    onSelectReasoningLevel: (ReasoningLevel) -> Unit = {}
 ) {
     val isBusy = isGenerating || isSending
     val canSend = !isBusy && !isProcessingDocument &&
@@ -80,6 +84,12 @@ fun ComposerBar(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
+        ReasoningSelectorBar(
+            selectedLevel = selectedReasoningLevel,
+            isSignedIn = isSignedIn,
+            enabled = !isBusy,
+            onSelectLevel = onSelectReasoningLevel
+        )
         AnimatedVisibility(
             visible = documentError != null,
             enter = fadeIn() + expandVertically(),

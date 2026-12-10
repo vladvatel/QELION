@@ -206,8 +206,6 @@ class QelionPersistenceSafetyTest {
             "invalid_header" to "WRONG_HEADER\nv1|del_all\n".toByteArray(StandardCharsets.UTF_8),
             "empty_bytes" to ByteArray(0),
             "header_only" to "${AtomicFilePendingReconciliationStore.HEADER_V1}\n".toByteArray(StandardCharsets.UTF_8),
-            "partial_bad_line" to "${AtomicFilePendingReconciliationStore.HEADER_V1}\nv1|del_all\nv1|broken|line\n"
-                .toByteArray(StandardCharsets.UTF_8),
             "invalid_utf8" to byteArrayOf(0xFF.toByte(), 0xFE.toByte(), 0x80.toByte(), 0xC0.toByte())
         )
         val newScope = CloudReconciliationScope.DeleteConversation("conv-new")
@@ -244,6 +242,18 @@ class QelionPersistenceSafetyTest {
             assertNotNull("clear() must refuse deleting corrupt primary ($name)", clearErr)
             assertArrayEquals(corruptBytes, primary.readBytes())
         }
+
+        // Forward compatibility: valid header with an unknown future scope line skips only unknown line
+        val partialDir = File(tempFolder.root, "safety_s3_partial_line").apply { mkdirs() }
+        val partialStore = AtomicFilePendingReconciliationStore(partialDir)
+        partialStore.fileForUid("uid-alice").writeBytes(
+            "${AtomicFilePendingReconciliationStore.HEADER_V1}\nv1|del_all\nv1|future_unknown|payload\n"
+                .toByteArray(StandardCharsets.UTF_8)
+        )
+        assertEquals(
+            DurableReadResult.Valid(listOf(CloudReconciliationScope.DeleteAllCloudData)),
+            partialStore.readScopesDetailed("uid-alice")
+        )
 
         // Migration ID map store also refuses overwriting/clearing corrupt primary directly
         val mapDir = File(tempFolder.root, "safety_s3_map").apply { mkdirs() }

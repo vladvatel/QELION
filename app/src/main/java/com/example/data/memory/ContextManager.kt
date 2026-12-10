@@ -1,5 +1,6 @@
 package com.example.data.memory
 
+import com.example.core.text.safeTruncate
 import com.example.domain.model.AttachedDocument
 import com.example.domain.model.ChatMessage
 import com.example.domain.model.Conversation
@@ -90,7 +91,7 @@ object PromptSecurityFormatter {
             .replace("<", "")
             .replace(">", "")
             .trim()
-            .take(maxLength)
+            .safeTruncate(maxLength)
             .ifEmpty { "necunoscut" }
     }
 
@@ -136,7 +137,7 @@ object PromptSecurityFormatter {
                 val fittedSummary = if (cleanSummary.length <= availableForBody) {
                     cleanSummary
                 } else {
-                    cleanSummary.take((availableForBody - 1).coerceAtLeast(1)).trimEnd() + "…"
+                    cleanSummary.safeTruncate((availableForBody - 1).coerceAtLeast(1)).trimEnd() + "…"
                 }
                 summaryBlock = "$openTag$fittedSummary$closeTag"
                 remaining -= summaryBlock.length
@@ -161,7 +162,7 @@ object PromptSecurityFormatter {
                         val minUsefulValue = 16
                         val availableValue = factsBudget - prefix.length - suffix.length
                         if (availableValue >= minUsefulValue && factLines.isEmpty()) {
-                            val trimmed = safeValue.take(availableValue - 1).trimEnd() + "…"
+                            val trimmed = safeValue.safeTruncate(availableValue - 1).trimEnd() + "…"
                             val clippedLine = "$prefix$trimmed$suffix"
                             factLines.add(clippedLine)
                             factsBudget -= clippedLine.length
@@ -265,7 +266,7 @@ object PromptSecurityFormatter {
             messagesToSummarize.forEach { turn ->
                 val speaker = if (turn.role == MessageRole.USER) "Utilizator" else "QELION"
                 append(speaker).append(": ")
-                    .append(neutralizeDelimiters(turn.text.take(2500)))
+                    .append(neutralizeDelimiters(turn.text.safeTruncate(2500)))
                     .append("\n\n")
             }
             append("</").append(TAG_TRANSCRIPT).append(">")
@@ -351,7 +352,7 @@ class DefaultContextManager(
             val formatted = if (msg.role == MessageRole.USER && msg.attachmentContent != null) {
                 val isHistoryDocTruncated = msg.attachmentContent.length > MAX_TURN_DOC_CHARS_IN_HISTORY
                 val truncatedDoc = if (isHistoryDocTruncated) {
-                    msg.attachmentContent.take(MAX_TURN_DOC_CHARS_IN_HISTORY) + "\n[…conținut trunchiat în istoric…]"
+                    msg.attachmentContent.safeTruncate(MAX_TURN_DOC_CHARS_IN_HISTORY) + "\n[…conținut trunchiat în istoric…]"
                 } else {
                     msg.attachmentContent
                 }
@@ -453,12 +454,12 @@ class DefaultContextManager(
     private fun fitNeutralizedPrefix(raw: String, maxNeutralizedChars: Int): String {
         if (maxNeutralizedChars <= 0 || raw.isEmpty()) return ""
         var candidateLen = minOf(raw.length, maxNeutralizedChars)
-        var slice = raw.take(candidateLen)
+        var slice = raw.safeTruncate(candidateLen)
         var neutralizedLen = PromptSecurityFormatter.neutralizeDelimiters(slice).length
         while (neutralizedLen > maxNeutralizedChars && candidateLen > 0) {
             val overshoot = neutralizedLen - maxNeutralizedChars
             candidateLen = (candidateLen - maxOf(1, overshoot)).coerceAtLeast(0)
-            slice = raw.take(candidateLen)
+            slice = raw.safeTruncate(candidateLen)
             neutralizedLen = PromptSecurityFormatter.neutralizeDelimiters(slice).length
         }
         return slice.trimEnd()
@@ -491,7 +492,7 @@ class DefaultContextManager(
             ?: "Conversație nouă"
 
         return if (candidate.length > MAX_TITLE_LENGTH) {
-            candidate.take(MAX_TITLE_LENGTH - 1).trimEnd() + "…"
+            candidate.safeTruncate(MAX_TITLE_LENGTH - 1).trimEnd() + "…"
         } else {
             candidate
         }

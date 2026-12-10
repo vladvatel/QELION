@@ -1124,8 +1124,7 @@ class QelionDurableSyncAndMigrationIdTest {
 
         val corruptionPayloads = listOf(
             "garbage_truncated" to "NOT_A_HEADER\n@@@broken\u0000",
-            "header_only" to "${AtomicFilePendingReconciliationStore.HEADER_V1}\n",
-            "partial_malformed_line" to "${AtomicFilePendingReconciliationStore.HEADER_V1}\n${s2.serialize()}\nv1|del_conv|extra|bad\n"
+            "header_only" to "${AtomicFilePendingReconciliationStore.HEADER_V1}\n"
         )
 
         for ((caseName, corruptPayload) in corruptionPayloads) {
@@ -1155,6 +1154,19 @@ class QelionDurableSyncAndMigrationIdTest {
                 freshStore.readScopesDetailed("uid-alice")
             )
         }
+
+        // Unknown/unparseable lines with a valid HEADER_V1 are skipped forward-compatibly
+        val fwdDir = File(tempFolder.root, "read_safety_r3_forward_compat")
+        val fwdStore = AtomicFilePendingReconciliationStore(fwdDir)
+        fwdStore.saveScopes("uid-alice", listOf(s1))
+        fwdStore.fileForUid("uid-alice").writeText(
+            "${AtomicFilePendingReconciliationStore.HEADER_V1}\n${s2.serialize()}\nv1|del_conv|extra|bad\n",
+            StandardCharsets.UTF_8
+        )
+        assertEquals(
+            DurableReadResult.Valid(listOf(s2)),
+            AtomicFilePendingReconciliationStore(fwdDir).readScopesDetailed("uid-alice")
+        )
 
         // Also verify AtomicFileMigrationIdMapStore recovers from valid .bak when primary is corrupt
         val mapDir = File(tempFolder.root, "read_safety_r3_map")
@@ -1245,8 +1257,12 @@ class QelionDurableSyncAndMigrationIdTest {
         assertNotNull("All corrupt copies must throw SyncPersistenceCorruptException", storeError)
         assertEquals(SyncPersistenceErrorKind.CORRUPT_DATA, storeError!!.kind)
 
+        // Non-quarantinable store keeps throwing, blocks writes/sync, and blocks SYNCED
+        val nonQuarantinableStore = object : PendingReconciliationStore by store {
+            override fun quarantineCorrupt(uid: String): Boolean = false
+        }
         val tracker = CloudSyncStateTracker(initialSessionId = "uid-alice")
-        val journal = PendingReconciliationJournal(tracker, store)
+        val journal = PendingReconciliationJournal(tracker, nonQuarantinableStore)
         var restoreError: SyncPersistenceCorruptException? = null
         try {
             journal.restoreForSession("uid-alice")
@@ -1282,12 +1298,30 @@ class QelionDurableSyncAndMigrationIdTest {
         }
         assertTrue(syncBlocked)
 
-        // All 3 files remain byte-for-byte identical on disk
+        // All 3 files remain byte-for-byte identical on disk when not quarantined
         assertArrayEquals(primaryBytes, primary.readBytes())
         assertArrayEquals(backupBytes, backup.readBytes())
         assertArrayEquals(tmpBytes, tmp.readBytes())
 
-        // Partial-line corruption with no backup rejects the entire file (no silent line drop)
+        // With real AtomicFilePendingReconciliationStore, restore quarantines corrupt files cleanly
+        // into *.corrupt.* preserving bytes and recovers the session without permanent lock-out.
+        val recoveredTracker = CloudSyncStateTracker(initialSessionId = "uid-alice")
+        val recoveredJournal = PendingReconciliationJournal(recoveredTracker, store)
+        recoveredJournal.restoreForSession("uid-alice")
+        assertFalse(recoveredJournal.isJournalUnreadable("uid-alice"))
+        assertFalse(recoveredTracker.hasJournalPersistenceError)
+        assertFalse(primary.exists())
+        assertFalse(backup.exists())
+        assertFalse(tmp.exists())
+        val quarantinedFiles = dir.listFiles().orEmpty().filter { ".corrupt." in it.name }
+        assertEquals(3, quarantinedFiles.size)
+        assertTrue(quarantinedFiles.any { it.readBytes().contentEquals(primaryBytes) })
+        assertTrue(quarantinedFiles.any { it.readBytes().contentEquals(backupBytes) })
+        assertTrue(quarantinedFiles.any { it.readBytes().contentEquals(tmpBytes) })
+        val postRecoveryToken = recoveredJournal.beginPreventiveWrite("uid-alice", s1)
+        assertTrue(postRecoveryToken.id > 0L)
+
+        // Forward compatibility: unknown scope lines inside a valid HEADER_V1 file are skipped cleanly
         val partialDir = File(tempFolder.root, "read_safety_r5_partial")
         val partialStore = AtomicFilePendingReconciliationStore(partialDir)
         partialDir.mkdirs()
@@ -1295,14 +1329,7 @@ class QelionDurableSyncAndMigrationIdTest {
         val partialPayload = "${AtomicFilePendingReconciliationStore.HEADER_V1}\n${s1.serialize()}\nv1|unknown_type|broken\n"
             .toByteArray(StandardCharsets.UTF_8)
         partialFile.writeBytes(partialPayload)
-        var partialFailed = false
-        try {
-            partialStore.loadScopes("uid-alice")
-        } catch (e: SyncPersistenceCorruptException) {
-            partialFailed = e.kind == SyncPersistenceErrorKind.CORRUPT_DATA
-        }
-        assertTrue("Partial-line corruption must throw instead of dropping invalid lines", partialFailed)
-        assertArrayEquals(partialPayload, partialFile.readBytes())
+        assertEquals(listOf(s1), partialStore.loadScopes("uid-alice"))
     }
 
     @Test
@@ -1529,8 +1556,11 @@ class QelionDurableSyncAndMigrationIdTest {
         alicePrimary.writeBytes(aliceCorruptBytes)
         aliceBackup.writeBytes(aliceCorruptBytes)
 
+        val nonQuarantinableStore = object : PendingReconciliationStore by store {
+            override fun quarantineCorrupt(uid: String): Boolean = false
+        }
         val tracker = CloudSyncStateTracker(initialSessionId = "uid-alice")
-        val journal = PendingReconciliationJournal(tracker, store)
+        val journal = PendingReconciliationJournal(tracker, nonQuarantinableStore)
 
         var aliceFailed = false
         try {
@@ -1564,6 +1594,14 @@ class QelionDurableSyncAndMigrationIdTest {
         assertArrayEquals(aliceCorruptBytes, alicePrimary.readBytes())
         assertArrayEquals(aliceCorruptBytes, aliceBackup.readBytes())
         assertTrue(journal.isJournalUnreadable("uid-alice"))
+
+        // Quarantining Alice's corrupt files ALSO leaves Bob's files completely untouched
+        store.saveScopes("uid-bob", listOf(bobScope))
+        val aliceQuarantineTracker = CloudSyncStateTracker(initialSessionId = "uid-alice")
+        val aliceQuarantineJournal = PendingReconciliationJournal(aliceQuarantineTracker, store)
+        aliceQuarantineJournal.restoreForSession("uid-alice")
+        assertFalse(aliceQuarantineJournal.isJournalUnreadable("uid-alice"))
+        assertEquals(DurableReadResult.Valid(listOf(bobScope)), store.readScopesDetailed("uid-bob"))
     }
 
     @Test

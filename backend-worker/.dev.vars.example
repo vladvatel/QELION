@@ -1,0 +1,7 @@
+# Do NOT commit real secrets!
+# For local `wrangler dev`, copy to `.dev.vars` (gitignored).
+# For production on Cloudflare Workers Free, run:
+#   npx wrangler secret put GROQ_API_KEY
+#   npx wrangler secret put OPENROUTER_API_KEY
+GROQ_API_KEY=
+OPENROUTER_API_KEY=

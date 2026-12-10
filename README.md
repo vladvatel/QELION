@@ -120,3 +120,30 @@ Configurația din `firebase.json` mapează atât `firestore.rules`, cât și `fi
 - **`firebase deploy --only firestore:rules`** publică **exclusiv** regulile de securitate (`firestore.rules`) și **omite** indexurile declarate în `firestore.indexes.json`. Fără indexul single-field `COLLECTION_GROUP` (`ASCENDING`) pe `messages.userId`, interogările `collectionGroup("messages").whereEqualTo("userId", uid)` folosite la ștergerea completă a datelor din cloud și la reconcilierea mesajelor orfane eșuează în producție cu `FAILED_PRECONDITION`.
 - **`firebase deploy --only firestore`** publică **configurația Firestore completă** declarată în `firebase.json` — atât regulile de securitate (`firestore.rules`), cât și indexurile (`firestore.indexes.json`, unde nu sunt necesare indexuri compuse pentru interogările actuale, ci doar `fieldOverride`-ul `COLLECTION_GROUP` pe `messages.userId`). Este comanda recomandată pentru a menține regulile și indexurile sincronizate.
 
+---
+
+## 7. Backend gratuit Cloudflare Workers Free (Nivelul de raționament Mediu — Qwen)
+
+Directorul `backend-worker/` conține Worker-ul Cloudflare **100% gratuit** (planul **Workers Free**, fără card bancar și fără facturare automată) care deservește exclusiv nivelul de raționament **Mediu** pentru utilizatorii autentificați cu Google:
+1. **Groq** — `qwen/qwen3.8-27b`
+2. **OpenRouter** — `qwen/qwen3.8-27b:free`
+3. **Cloudflare Workers AI** — `@cf/qwen/qwen2.5-coder-32b-instruct` (prin bindingul nativ `[ai] binding = "AI"`, fără token extern)
+
+> **Securitate:** Cheile `GROQ_API_KEY` și `OPENROUTER_API_KEY` NU trebuie adăugate în `app/build.gradle.kts`, `.env.example`, `BuildConfig` sau în APK/AAB. Ele stau exclusiv ca secrete Cloudflare server-side.
+
+### Teste automate pentru Worker (Node.js 20+, fără internet sau credențiale)
+```bash
+node --test backend-worker/test/worker.test.mjs
+```
+
+### Deploy în Cloudflare Workers Free
+```bash
+cd backend-worker
+npx wrangler login
+npx wrangler secret put GROQ_API_KEY
+npx wrangler secret put OPENROUTER_API_KEY
+npx wrangler deploy
+```
+După deploy, copiază URL-ul HTTPS al Worker-ului (de forma `https://qelion-qwen-backend.<subdomen>.workers.dev`) în resursa `qelion_qwen_backend_url` din `app/src/main/res/values/strings.xml` și recompilează aplicația Android.
+
+
