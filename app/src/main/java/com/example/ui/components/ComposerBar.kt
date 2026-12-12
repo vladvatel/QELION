@@ -49,7 +49,8 @@ import com.example.ui.theme.QelionBlue
 import com.example.ui.theme.QelionBlueBright
 import com.example.ui.theme.QelionBlueContainer
 import com.example.ui.theme.QelionCharcoal
-import com.example.ui.theme.QelionCharcoalElevated
+import com.example.ui.theme.QelionComposerBlue
+import com.example.ui.theme.QelionComposerBlueBorder
 import com.example.ui.theme.QelionErrorContainer
 import com.example.ui.theme.QelionErrorRed
 import com.example.ui.theme.QelionSurfaceBorder
@@ -74,6 +75,7 @@ fun ComposerBar(
     isSending: Boolean = false,
     selectedReasoningLevel: ReasoningLevel = ReasoningLevel.DEFAULT,
     isSignedIn: Boolean = false,
+    isMediumBackendConfigured: Boolean = true,
     onSelectReasoningLevel: (ReasoningLevel) -> Unit = {}
 ) {
     val isBusy = isGenerating || isSending
@@ -84,12 +86,6 @@ fun ComposerBar(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        ReasoningSelectorBar(
-            selectedLevel = selectedReasoningLevel,
-            isSignedIn = isSignedIn,
-            enabled = !isBusy,
-            onSelectLevel = onSelectReasoningLevel
-        )
         AnimatedVisibility(
             visible = documentError != null,
             enter = fadeIn() + expandVertically(),
@@ -131,9 +127,10 @@ fun ComposerBar(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(24.dp))
-                .background(QelionCharcoalElevated)
-                .border(1.dp, QelionSurfaceBorder, RoundedCornerShape(24.dp))
+                .background(QelionComposerBlue)
+                .border(1.dp, QelionComposerBlueBorder, RoundedCornerShape(24.dp))
                 .padding(horizontal = 8.dp, vertical = 6.dp)
+                .testTag("composer_box")
         ) {
             AnimatedVisibility(
                 visible = isProcessingDocument || attachedDocument != null,
@@ -168,9 +165,40 @@ fun ComposerBar(
                 }
             }
 
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 10.dp, end = 10.dp, top = 8.dp, bottom = 4.dp),
+                contentAlignment = Alignment.CenterStart
+            ) {
+                if (inputText.isEmpty()) {
+                    Text(
+                        text = stringResource(R.string.composer_hint),
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = QelionTextTertiary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                BasicTextField(
+                    value = inputText,
+                    onValueChange = onInputTextChange,
+                    textStyle = MaterialTheme.typography.bodyLarge.copy(color = QelionTextPrimary),
+                    cursorBrush = SolidColor(QelionBlueBright),
+                    maxLines = 6,
+                    keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("message_input")
+                )
+            }
+
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.Bottom
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("composer_actions_row"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 IconButton(
                     onClick = onAttachClick,
@@ -187,34 +215,17 @@ fun ComposerBar(
                 }
 
                 Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .padding(vertical = 12.dp, horizontal = 4.dp),
+                    modifier = Modifier.weight(1f),
                     contentAlignment = Alignment.CenterStart
                 ) {
-                    if (inputText.isEmpty()) {
-                        Text(
-                            text = stringResource(R.string.composer_hint),
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = QelionTextTertiary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    BasicTextField(
-                        value = inputText,
-                        onValueChange = onInputTextChange,
-                        textStyle = MaterialTheme.typography.bodyLarge.copy(color = QelionTextPrimary),
-                        cursorBrush = SolidColor(QelionBlueBright),
-                        maxLines = 6,
-                        keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("message_input")
+                    ReasoningSelectorBar(
+                        selectedLevel = selectedReasoningLevel,
+                        isSignedIn = isSignedIn,
+                        isMediumBackendConfigured = isMediumBackendConfigured,
+                        enabled = !isBusy,
+                        onSelectLevel = onSelectReasoningLevel
                     )
                 }
-
-                Spacer(modifier = Modifier.width(4.dp))
 
                 if (isGenerating) {
                     IconButton(

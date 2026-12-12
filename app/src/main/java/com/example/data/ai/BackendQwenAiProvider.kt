@@ -234,6 +234,11 @@ class BackendQwenAiProvider(
             .writeTimeout(15, TimeUnit.SECONDS)
             .build()
 
+        fun isConfigured(context: Context): Boolean =
+            runCatching {
+                validateBaseUrl(context.getString(R.string.qelion_qwen_backend_url)) != null
+            }.getOrDefault(false)
+
         internal fun validateBaseUrl(rawUrl: String): String? {
             val cleaned = rawUrl.trim().trimEnd('/')
             if (cleaned.isEmpty()) return null

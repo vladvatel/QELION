@@ -562,6 +562,31 @@ class ExampleRobolectricTest {
     fun `auth screen renders all 4 benefits and reasoning dialog locks Medium only for guests`() {
         var guestSelected: ReasoningLevel? = null
         var signedInSelected: ReasoningLevel? = null
+        val context = ApplicationProvider.getApplicationContext<Context>()
+
+        val selectorStrings = listOf(
+            R.string.reasoning_selector_title,
+            R.string.reasoning_selector_subtitle,
+            R.string.reasoning_level_low_title,
+            R.string.reasoning_level_low_badge,
+            R.string.reasoning_level_low_desc,
+            R.string.reasoning_level_medium_title,
+            R.string.reasoning_level_medium_badge,
+            R.string.reasoning_level_medium_desc,
+            R.string.reasoning_level_high_title,
+            R.string.reasoning_level_high_badge,
+            R.string.reasoning_level_high_desc,
+            R.string.reasoning_level_max_title,
+            R.string.reasoning_level_max_badge,
+            R.string.reasoning_level_max_desc
+        ).map { context.getString(it) }
+
+        val forbiddenModelNames = listOf("Gemini", "Qwen", "Groq", "OpenRouter", "Hydrogen", "Flash", "Coder")
+        selectorStrings.forEach { text ->
+            forbiddenModelNames.forEach { modelName ->
+                assertFalse("Unexpected model name '$modelName' in '$text'", text.contains(modelName, ignoreCase = true))
+            }
+        }
 
         composeTestRule.setContent {
             QelionTheme {
@@ -572,11 +597,21 @@ class ExampleRobolectricTest {
                         onSignInClick = {},
                         onContinueWithoutAccount = {}
                     )
-                    ReasoningSelectorBar(
-                        selectedLevel = ReasoningLevel.MAX,
+                    com.example.ui.components.ComposerBar(
+                        inputText = "",
+                        attachedDocument = null,
+                        isProcessingDocument = false,
+                        documentError = null,
+                        isGenerating = false,
+                        onInputTextChange = {},
+                        onAttachClick = {},
+                        onRemoveAttachment = {},
+                        onDismissDocumentError = {},
+                        onSendClick = {},
+                        onStopClick = {},
+                        selectedReasoningLevel = ReasoningLevel.MAX,
                         isSignedIn = false,
-                        enabled = true,
-                        onSelectLevel = { guestSelected = it }
+                        onSelectReasoningLevel = { guestSelected = it }
                     )
                 }
             }
@@ -588,9 +623,24 @@ class ExampleRobolectricTest {
         composeTestRule.onNodeWithText("Acces la toate modelele QELION (în limitele planului)").assertIsDisplayed()
         composeTestRule.onNodeWithText("Conectare securizată direct din aplicație").assertIsDisplayed()
 
-        // Guest dialog shows all 4 levels, grays/disables Medium with yellow warning badge
+        composeTestRule.onNodeWithTag("composer_box").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("composer_actions_row").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("attach_document_button").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("reasoning_selector_trigger").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("send_button").assertIsDisplayed()
+
+        // Guest dialog shows all 4 levels with exact badges & descriptions, graying/disabling Medium
         composeTestRule.onNodeWithTag("reasoning_selector_trigger").performClick()
         composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithText("De bază • 1 model").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Solicitări simple, răspunsuri scurte și întrebări uzuale").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Echilibrat • 4 modele").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Conversații, explicații și sarcini de complexitate moderată").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Performant • 2 modele").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Sarcini complexe, analiză, programare și raționament susținut").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Model de vârf • 1 model").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Analiză în profunzime, programare complexă și sarcini multilaterale").assertIsDisplayed()
+
         composeTestRule.onNodeWithTag("reasoning_option_low").assertIsEnabled()
         composeTestRule.onNodeWithTag("reasoning_option_medium").assertIsDisplayed().assertIsNotEnabled()
         composeTestRule.onNodeWithTag("reasoning_option_medium_auth_warning").assertIsDisplayed()
@@ -600,12 +650,29 @@ class ExampleRobolectricTest {
         assertEquals(ReasoningLevel.HIGH, guestSelected)
         assertNull(signedInSelected)
 
-        // Signed-in dialog enables Medium and clears guest warning
+        // Signed-in dialog when backend is unconfigured disables Medium with deployment warning
         composeTestRule.setContent {
             QelionTheme {
                 ReasoningLevelDialog(
                     selectedLevel = ReasoningLevel.MAX,
                     isSignedIn = true,
+                    isMediumBackendConfigured = false,
+                    onSelectLevel = { signedInSelected = it },
+                    onDismiss = {}
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("reasoning_option_medium").assertIsDisplayed().assertIsNotEnabled()
+        composeTestRule.onNodeWithText("⚠ Necesită deploy-ul și URL-ul Worker-ului Cloudflare").assertIsDisplayed()
+
+        // Signed-in dialog enables Medium and clears warning once backend URL is configured
+        composeTestRule.setContent {
+            QelionTheme {
+                ReasoningLevelDialog(
+                    selectedLevel = ReasoningLevel.MAX,
+                    isSignedIn = true,
+                    isMediumBackendConfigured = true,
                     onSelectLevel = { signedInSelected = it },
                     onDismiss = {}
                 )

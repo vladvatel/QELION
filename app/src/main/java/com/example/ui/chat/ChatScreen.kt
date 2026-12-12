@@ -754,6 +754,7 @@ private fun ChatWorkspace(
                     isSending = uiState.isSending,
                     selectedReasoningLevel = uiState.selectedReasoningLevel,
                     isSignedIn = isSignedIn,
+                    isMediumBackendConfigured = uiState.isMediumBackendConfigured,
                     onInputTextChange = onInputChange,
                     onSelectReasoningLevel = onSelectReasoningLevel,
                     onAttachClick = onAttachClick,

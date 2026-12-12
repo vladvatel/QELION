@@ -103,7 +103,21 @@ class QelionReasoningAndBackendTest {
 
         val highPlan = FirebaseGeminiAiProvider.buildExecutionPlanForLevel(ReasoningLevel.HIGH, explicitWebSearch = false)
         assertEquals(listOf("gemini-3.8-flash", "gemini-3.8-flash"), highPlan.map { it.spec.apiModelId })
-        assertEquals(listOf(false, true), highPlan.map { it.onlyOnPriorQuotaFailure })
+        assertEquals(listOf(true, false), highPlan.map { it.enableWebSearch })
+        assertEquals(listOf(false, false), highPlan.map { it.onlyOnPriorQuotaFailure })
+        assertEquals(
+            listOf(
+                FirebaseGeminiAiProvider.SINGLE_LEVEL_PRIMARY_TIMEOUT_MS,
+                FirebaseGeminiAiProvider.SINGLE_LEVEL_NO_SEARCH_RETRY_TIMEOUT_MS
+            ),
+            highPlan.map { it.firstChunkTimeoutMs }
+        )
+        assertTrue(highPlan.sumOf { it.firstChunkTimeoutMs } <= FirebaseGeminiAiProvider.TOTAL_FIRST_CHUNK_TIMEOUT_MS)
+
+        val highSearchPlan = FirebaseGeminiAiProvider.buildExecutionPlanForLevel(ReasoningLevel.HIGH, explicitWebSearch = true)
+        assertEquals(1, highSearchPlan.size)
+        assertEquals(true, highSearchPlan.single().enableWebSearch)
+        assertEquals(FirebaseGeminiAiProvider.SINGLE_LEVEL_EXPLICIT_SEARCH_TIMEOUT_MS, highSearchPlan.single().firstChunkTimeoutMs)
 
         assertEquals(
             listOf(ReasoningLevel.LOW, ReasoningLevel.HIGH, ReasoningLevel.MAX),
@@ -115,6 +129,55 @@ class QelionReasoningAndBackendTest {
         )
         assertEquals(ReasoningLevel.MAX, ReasoningLevel.effectiveForAuth(ReasoningLevel.MEDIUM, isSignedIn = false))
         assertEquals(ReasoningLevel.MEDIUM, ReasoningLevel.effectiveForAuth(ReasoningLevel.MEDIUM, isSignedIn = true))
+    }
+
+    @Test
+    fun `single-level plan retries same model without Google Search when Search attempt times out`() = runTest {
+        val plan = FirebaseGeminiAiProvider.buildExecutionPlanForLevel(
+            level = ReasoningLevel.MAX,
+            explicitWebSearch = false
+        )
+        val attempted = mutableListOf<Pair<String, Boolean>>()
+
+        val result = com.example.data.ai.StreamCascadeExecutor.executeChunks(
+            candidates = plan.map { attempt ->
+                com.example.data.ai.CascadeChunkCandidate(
+                    modelId = attempt.spec.apiModelId,
+                    firstChunkTimeoutMs = attempt.firstChunkTimeoutMs,
+                    enableWebSearch = attempt.enableWebSearch,
+                    onlyOnPriorQuotaFailure = attempt.onlyOnPriorQuotaFailure,
+                    stream = {
+                        flow {
+                            if (attempt.enableWebSearch) {
+                                // Simulate Search-enabled attempt stalling past 25s primary timeout
+                                kotlinx.coroutines.delay(attempt.firstChunkTimeoutMs + 5_000L)
+                            } else {
+                                kotlinx.coroutines.delay(1_000L)
+                                emit(com.example.data.ai.AiStreamChunk(text = "Răspuns reușit fără Search"))
+                            }
+                        }
+                    }
+                )
+            },
+            chunkInactivityTimeoutMs = FirebaseGeminiAiProvider.CHUNK_INACTIVITY_TIMEOUT_MS,
+            totalFirstChunkTimeoutMs = FirebaseGeminiAiProvider.TOTAL_FIRST_CHUNK_TIMEOUT_MS,
+            isCascadableFailure = { true },
+            isQuotaFailure = { false },
+            onDelta = { _, _ -> },
+            onCandidateSelected = { candidate, _ ->
+                attempted.add(candidate.modelId to candidate.enableWebSearch)
+            }
+        )
+
+        assertEquals(
+            listOf(
+                "gemini-4-hydrogen" to true,
+                "gemini-4-hydrogen" to false
+            ),
+            attempted
+        )
+        assertEquals("gemini-4-hydrogen", result.modelUsed)
+        assertEquals("Răspuns reușit fără Search", result.fullText)
     }
 
     @Test
@@ -508,7 +571,7 @@ class QelionReasoningAndBackendTest {
             guestVm.uiState.value.generationError
         )
 
-        // Signed-in session can select & persist MEDIUM
+        // Signed-in session with configured backend can select & persist MEDIUM
         val signedInVm = ChatViewModel(
             application = Application(),
             repository = InMemoryRepo(),
@@ -517,6 +580,7 @@ class QelionReasoningAndBackendTest {
             contextManager = DefaultContextManager(),
             appPreferences = prefs,
             isSignedIn = true,
+            isMediumBackendConfigured = true,
             stringResolver = ::testStringResolver
         )
         advanceUntilIdle()
@@ -524,6 +588,25 @@ class QelionReasoningAndBackendTest {
         signedInVm.selectReasoningLevel(ReasoningLevel.MEDIUM)
         assertEquals(ReasoningLevel.MEDIUM, signedInVm.uiState.value.selectedReasoningLevel)
         assertEquals(ReasoningLevel.MEDIUM, prefs.getSelectedReasoningLevel())
+
+        // Signed-in session when Cloudflare backend URL is not configured resets stale MEDIUM -> MAX
+        val unconfiguredVm = ChatViewModel(
+            application = Application(),
+            repository = InMemoryRepo(),
+            aiProvider = quotaProvider,
+            documentExtractor = NoOpExtractor(),
+            contextManager = DefaultContextManager(),
+            appPreferences = prefs,
+            isSignedIn = true,
+            isMediumBackendConfigured = false,
+            stringResolver = ::testStringResolver
+        )
+        advanceUntilIdle()
+        assertFalse(unconfiguredVm.uiState.value.isMediumBackendConfigured)
+        assertEquals(ReasoningLevel.MAX, unconfiguredVm.uiState.value.selectedReasoningLevel)
+        assertEquals(ReasoningLevel.MAX, prefs.getSelectedReasoningLevel())
+        unconfiguredVm.selectReasoningLevel(ReasoningLevel.MEDIUM)
+        assertEquals(ReasoningLevel.MAX, unconfiguredVm.uiState.value.selectedReasoningLevel)
     }
 
     private class InMemoryAppPreferences : AppPreferences {

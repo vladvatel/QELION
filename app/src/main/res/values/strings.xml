@@ -197,19 +197,25 @@
     <string name="action_yes">Da</string>
     <string name="action_no">Nu</string>
 
-    <!-- Niveluri de raționament & Cascadă Qwen -->
+    <!-- Niveluri de raționament -->
     <string name="reasoning_selector_title">Nivel de raționament</string>
-    <string name="reasoning_selector_subtitle">Selectează modelul și profunzimea analizei</string>
+    <string name="reasoning_selector_subtitle">Alege nivelul de raționament potrivit</string>
+    <string name="reasoning_selector_chip_label">Raționament: %1$s</string>
     <string name="cd_select_reasoning_level">Selectează nivelul de raționament</string>
     <string name="reasoning_level_low_title">Redus</string>
-    <string name="reasoning_level_low_desc">Gemini 3.5 Flash-Lite · Răspunsuri rapide pentru sarcini zilnice</string>
+    <string name="reasoning_level_low_badge">De bază • 1 model</string>
+    <string name="reasoning_level_low_desc">Solicitări simple, răspunsuri scurte și întrebări uzuale</string>
     <string name="reasoning_level_medium_title">Mediu</string>
-    <string name="reasoning_level_medium_desc">Qwen3.8 27B (Groq / OpenRouter) · Qwen2.5 Coder 32B</string>
+    <string name="reasoning_level_medium_badge">Echilibrat • 4 modele</string>
+    <string name="reasoning_level_medium_desc">Conversații, explicații și sarcini de complexitate moderată</string>
     <string name="reasoning_level_high_title">Înalt</string>
-    <string name="reasoning_level_high_desc">Gemini 3.8 Flash · Echilibru avansat pentru analiză și cod</string>
+    <string name="reasoning_level_high_badge">Performant • 2 modele</string>
+    <string name="reasoning_level_high_desc">Sarcini complexe, analiză, programare și raționament susținut</string>
     <string name="reasoning_level_max_title">Maxim</string>
-    <string name="reasoning_level_max_desc">Gemini 4 Hydrogen · Raționament avansat și precizie maximă</string>
+    <string name="reasoning_level_max_badge">Model de vârf • 1 model</string>
+    <string name="reasoning_level_max_desc">Analiză în profunzime, programare complexă și sarcini multilaterale</string>
     <string name="reasoning_medium_requires_google">⚠ Necesită autentificare cu Google</string>
+    <string name="reasoning_medium_backend_unconfigured">⚠ Necesită deploy-ul și URL-ul Worker-ului Cloudflare</string>
     <string name="error_current_tier_quota_exceeded">Modelul sau modelele curente au atins limita de utilizare. Selectează un alt grad de raționament pentru a continua.</string>
     <string name="error_all_plans_quota_exceeded">Ai atins limita de utilizare a planului tău. Încearcă din nou mai târziu.</string>
     <string name="error_qwen_backend_not_configured">Backendul Cloudflare Workers pentru nivelul Mediu nu este configurat încă. Configurează URL-ul Worker-ului după deploy.</string>

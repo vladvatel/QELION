@@ -602,6 +602,9 @@ class FirebaseGeminiAiProvider(
          */
         const val TOTAL_FIRST_CHUNK_TIMEOUT_MS = 60_000L
         const val QUOTA_NO_SEARCH_RETRY_TIMEOUT_MS = 7_000L
+        const val SINGLE_LEVEL_PRIMARY_TIMEOUT_MS = 25_000L
+        const val SINGLE_LEVEL_NO_SEARCH_RETRY_TIMEOUT_MS = 32_000L
+        const val SINGLE_LEVEL_EXPLICIT_SEARCH_TIMEOUT_MS = 55_000L
         const val CHUNK_INACTIVITY_TIMEOUT_MS = 20_000L
         const val SUMMARY_TIMEOUT_MS = 20_000L
 
@@ -659,6 +662,12 @@ class FirebaseGeminiAiProvider(
             val worstCaseMs = computeMaxExecutionPlanTimeoutMs(explicitWebSearch = false)
             check(worstCaseMs <= TOTAL_FIRST_CHUNK_TIMEOUT_MS) {
                 "Worst-case AI cascade budget (${worstCaseMs}ms) exceeds TOTAL_FIRST_CHUNK_TIMEOUT_MS (${TOTAL_FIRST_CHUNK_TIMEOUT_MS}ms)"
+            }
+            check(SINGLE_LEVEL_PRIMARY_TIMEOUT_MS + SINGLE_LEVEL_NO_SEARCH_RETRY_TIMEOUT_MS <= TOTAL_FIRST_CHUNK_TIMEOUT_MS) {
+                "Single-level retry budget exceeds TOTAL_FIRST_CHUNK_TIMEOUT_MS (${TOTAL_FIRST_CHUNK_TIMEOUT_MS}ms)"
+            }
+            check(SINGLE_LEVEL_EXPLICIT_SEARCH_TIMEOUT_MS <= TOTAL_FIRST_CHUNK_TIMEOUT_MS) {
+                "Single-level explicit search timeout exceeds TOTAL_FIRST_CHUNK_TIMEOUT_MS (${TOTAL_FIRST_CHUNK_TIMEOUT_MS}ms)"
             }
         }
 
@@ -724,10 +733,41 @@ class FirebaseGeminiAiProvider(
             cascade: List<CascadeModelSpec> = MODEL_CASCADE
         ): List<CascadeModelAttempt> {
             val spec = specForReasoningLevel(level, cascade) ?: return emptyList()
-            return buildExecutionPlan(
-                explicitWebSearch = explicitWebSearch,
-                cascade = listOf(spec)
-            )
+            if (!spec.supportsWebSearch) {
+                return listOf(
+                    CascadeModelAttempt(
+                        spec = spec,
+                        enableWebSearch = false,
+                        onlyOnPriorQuotaFailure = false,
+                        firstChunkTimeoutMs = SINGLE_LEVEL_EXPLICIT_SEARCH_TIMEOUT_MS
+                    )
+                )
+            }
+            return if (explicitWebSearch) {
+                listOf(
+                    CascadeModelAttempt(
+                        spec = spec,
+                        enableWebSearch = true,
+                        onlyOnPriorQuotaFailure = false,
+                        firstChunkTimeoutMs = SINGLE_LEVEL_EXPLICIT_SEARCH_TIMEOUT_MS
+                    )
+                )
+            } else {
+                listOf(
+                    CascadeModelAttempt(
+                        spec = spec,
+                        enableWebSearch = true,
+                        onlyOnPriorQuotaFailure = false,
+                        firstChunkTimeoutMs = SINGLE_LEVEL_PRIMARY_TIMEOUT_MS
+                    ),
+                    CascadeModelAttempt(
+                        spec = spec,
+                        enableWebSearch = false,
+                        onlyOnPriorQuotaFailure = false,
+                        firstChunkTimeoutMs = SINGLE_LEVEL_NO_SEARCH_RETRY_TIMEOUT_MS
+                    )
+                )
+            }
         }
 
         fun buildExecutionPlan(
@@ -815,7 +855,9 @@ class FirebaseGeminiAiProvider(
             "quota",
             "rate limit",
             "too many requests",
-            "deadline exceeded"
+            "deadline exceeded",
+            "timed out",
+            "timeout"
         )
 
         private val QUOTA_ERROR_PHRASES = listOf(
@@ -1162,7 +1204,11 @@ class FirebaseGeminiAiProvider(
         ) {
             return false
         }
-        if (e is RequestTimeoutException || e is QuotaExceededException || e is ServerException) {
+        if (e is RequestTimeoutException ||
+            e is java.net.SocketTimeoutException ||
+            e is QuotaExceededException ||
+            e is ServerException
+        ) {
             return true
         }
         if (isQuotaException(e)) {

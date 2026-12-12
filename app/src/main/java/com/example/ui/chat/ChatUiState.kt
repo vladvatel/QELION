@@ -37,5 +37,6 @@ data class ChatUiState(
     val showNotificationPromptBar: Boolean = false,
     val searchQuery: String = "",
     val selectedReasoningLevel: ReasoningLevel = ReasoningLevel.DEFAULT,
-    val isSignedIn: Boolean = false
+    val isSignedIn: Boolean = false,
+    val isMediumBackendConfigured: Boolean = true
 )

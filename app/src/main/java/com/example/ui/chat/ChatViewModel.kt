@@ -134,7 +134,9 @@ class ChatViewModel(
     private val appPreferences: AppPreferences,
     private val currentFirebaseUser: FirebaseUser? = null,
     private val localDatabase: QelionDatabase? = null,
+    private val localDatabaseProvider: () -> QelionDatabase? = { localDatabase },
     private val isSignedIn: Boolean = currentFirebaseUser != null,
+    private val isMediumBackendConfigured: Boolean = true,
     private val stringResolver: (Int) -> String = { resId -> application.getString(resId) },
     private val hasNotificationPermissionProvider: () -> Boolean = {
         QelionNotificationHelper.hasNotificationPermission(application)
@@ -147,13 +149,18 @@ class ChatViewModel(
     },
     private val retryDelayFn: suspend (Long) -> Unit = { kotlinx.coroutines.delay(it) },
     private val cloudInitializer: (suspend () -> Result<Unit>)? =
-        if (repository is CloudSyncCapable && currentFirebaseUser != null && localDatabase != null) {
+        if (repository is CloudSyncCapable && currentFirebaseUser != null) {
             {
-                repository.initializeAndMigrateFromLocal(
-                    user = currentFirebaseUser,
-                    appPreferences = appPreferences,
-                    localDatabase = localDatabase
-                )
+                val resolvedLocalDb = localDatabaseProvider()
+                if (resolvedLocalDb == null) {
+                    Result.success(Unit)
+                } else {
+                    repository.initializeAndMigrateFromLocal(
+                        user = currentFirebaseUser,
+                        appPreferences = appPreferences,
+                        localDatabase = resolvedLocalDb
+                    )
+                }
             }
         } else {
             null
@@ -176,16 +183,21 @@ class ChatViewModel(
     private val persistedCompletedReplyTokens = ConcurrentHashMap.newKeySet<Long>()
     private val lastAutoSummarizedCountByConv = ConcurrentHashMap<String, Int>()
 
+    private val storedInitialReasoningLevel = appPreferences.getSelectedReasoningLevel()
+    private val normalizedInitialReasoningLevel = ReasoningLevel.effectiveForAvailability(
+        selected = storedInitialReasoningLevel,
+        isSignedIn = isSignedIn,
+        isMediumBackendConfigured = isMediumBackendConfigured
+    )
+
     private val _uiState = MutableStateFlow(
         ChatUiState(
             startupDestination = appPreferences.getStartupDestination(),
             showStartupChoicePrompt = !appPreferences.hasCompletedStartupChoice(),
             syncStatus = syncCapable?.syncStatus?.value ?: CloudSyncStatus.LOCAL_ONLY,
-            selectedReasoningLevel = ReasoningLevel.effectiveForAuth(
-                appPreferences.getSelectedReasoningLevel(),
-                isSignedIn
-            ),
-            isSignedIn = isSignedIn
+            selectedReasoningLevel = normalizedInitialReasoningLevel,
+            isSignedIn = isSignedIn,
+            isMediumBackendConfigured = isMediumBackendConfigured
         )
     )
     val uiState: StateFlow<ChatUiState> = _uiState.asStateFlow()
@@ -200,8 +212,9 @@ class ChatViewModel(
             hasPending = { cloud.hasPendingReconciliations.value },
             currentVersion = { cloud.pendingReconciliationVersion.value },
             runPass = {
+                val resolvedLocalDb = localDatabaseProvider()
                 val result = cloud.reconcilePendingOperations(
-                    localDatabase = localDatabase,
+                    localDatabase = resolvedLocalDb,
                     appPreferences = appPreferences
                 )
                 if (result.isFailure && !isSigningOut) {
@@ -215,6 +228,9 @@ class ChatViewModel(
     }
 
     init {
+        if (storedInitialReasoningLevel != normalizedInitialReasoningLevel) {
+            appPreferences.setSelectedReasoningLevel(normalizedInitialReasoningLevel)
+        }
         if (syncCapable != null) {
             viewModelScope.launch {
                 syncCapable.syncStatus.collect { status ->
@@ -840,7 +856,7 @@ class ChatViewModel(
     }
 
     fun selectReasoningLevel(level: ReasoningLevel) {
-        if (level.requiresGoogleSignIn && !isSignedIn) {
+        if (level.requiresGoogleSignIn && (!isSignedIn || !isMediumBackendConfigured)) {
             return
         }
         appPreferences.setSelectedReasoningLevel(level)
@@ -1044,9 +1060,10 @@ class ChatViewModel(
                     !appPreferences.hasDeclinedNotificationPrompt() &&
                     !hasNotificationPermissionProvider()
 
-                val effectiveLevel = ReasoningLevel.effectiveForAuth(
-                    _uiState.value.selectedReasoningLevel,
-                    isSignedIn
+                val effectiveLevel = ReasoningLevel.effectiveForAvailability(
+                    selected = _uiState.value.selectedReasoningLevel,
+                    isSignedIn = isSignedIn,
+                    isMediumBackendConfigured = isMediumBackendConfigured
                 )
 
                 val plannedStages = ThinkingStagePlanner.planStages(
@@ -1246,9 +1263,10 @@ class ChatViewModel(
                     includeDeveloperIntroQuestion = shouldIncludeDevIntro
                 )
 
-                val effectiveLevel = ReasoningLevel.effectiveForAuth(
-                    _uiState.value.selectedReasoningLevel,
-                    isSignedIn
+                val effectiveLevel = ReasoningLevel.effectiveForAvailability(
+                    selected = _uiState.value.selectedReasoningLevel,
+                    isSignedIn = isSignedIn,
+                    isMediumBackendConfigured = isMediumBackendConfigured
                 )
 
                 val plannedStages = ThinkingStagePlanner.planStages(
@@ -1589,14 +1607,15 @@ class ChatViewModelFactory(
 ) : ViewModelProvider.Factory {
     @Suppress("UNCHECKED_CAST")
     override fun <T : ViewModel> create(modelClass: Class<T>): T {
-        val db = QelionDatabase.getInstance(application)
         val repository: ConversationRepository = if (currentUser != null) {
             FirestoreConversationRepository(application, currentUser.uid)
         } else {
+            val db = QelionDatabase.getInstance(application)
             RoomConversationRepository(db.conversationDao(), db.memoryFactDao())
         }
         val geminiProvider = FirebaseGeminiAiProvider(application)
         val qwenProvider = BackendQwenAiProvider(application)
+        val isMediumBackendConfigured = BackendQwenAiProvider.isConfigured(application)
         val aiProvider = RoutedQelionAiProvider(
             context = application,
             geminiProvider = geminiProvider,
@@ -1614,7 +1633,8 @@ class ChatViewModelFactory(
             contextManager = contextManager,
             appPreferences = appPreferences,
             currentFirebaseUser = currentUser,
-            localDatabase = db
+            localDatabaseProvider = { QelionDatabase.getInstance(application) },
+            isMediumBackendConfigured = isMediumBackendConfigured
         ) as T
     }
 }

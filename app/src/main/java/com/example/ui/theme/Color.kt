@@ -31,3 +31,18 @@ val QelionSuccessGreen = Color(0xFF34D399)
 val QelionCodeBackground = Color(0xFF0D111A)
 val QelionUserBubble = Color(0xFF162238)
 val QelionUserBubbleBorder = Color(0xFF273D66)
+
+// Blue Composer Surface & Border
+val QelionComposerBlue = Color(0xFF12213B)
+val QelionComposerBlueBorder = Color(0xFF2A4A7F)
+val QelionComposerPillBlue = Color(0xFF192D50)
+
+// Reasoning Tier Color Scheme
+val QelionTierLowAccent = Color(0xFF34D399)
+val QelionTierLowContainer = Color(0xFF0F2924)
+val QelionTierMediumAccent = Color(0xFF38BDF8)
+val QelionTierMediumContainer = Color(0xFF10283A)
+val QelionTierHighAccent = Color(0xFF60A5FA)
+val QelionTierHighContainer = Color(0xFF14274A)
+val QelionTierMaxAccent = Color(0xFFA78BFA)
+val QelionTierMaxContainer = Color(0xFF231B3E)

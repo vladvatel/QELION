@@ -33,5 +33,16 @@ enum class ReasoningLevel(val storageKey: String) {
 
         fun effectiveForAuth(selected: ReasoningLevel, isSignedIn: Boolean): ReasoningLevel =
             if (!isSignedIn && selected.requiresGoogleSignIn) DEFAULT else selected
+
+        fun effectiveForAvailability(
+            selected: ReasoningLevel,
+            isSignedIn: Boolean,
+            isMediumBackendConfigured: Boolean = true
+        ): ReasoningLevel =
+            if (selected.requiresGoogleSignIn && (!isSignedIn || !isMediumBackendConfigured)) {
+                DEFAULT
+            } else {
+                selected
+            }
     }
 }
